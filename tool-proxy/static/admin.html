@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DeepSeek Tool Proxy - 控制台与配置管理</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-primary: #0f172a;
+      --bg-card: rgba(30, 41, 59, 0.7);
+      --border-color: rgba(255, 255, 255, 0.1);
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent-blue: #38bdf8;
+      --accent-indigo: #6366f1;
+      --accent-green: #22c55e;
+      --accent-red: #ef4444;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    }
+
+    body {
+      background-color: var(--bg-primary);
+      background-image: 
+        radial-gradient(at 0% 0%, rgba(99, 102, 241, 0.15) 0px, transparent 50%),
+        radial-gradient(at 100% 100%, rgba(56, 189, 248, 0.15) 0px, transparent 50%);
+      color: var(--text-main);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      padding: 1.5rem 2rem;
+      border-bottom: 1px solid var(--border-color);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      backdrop-filter: blur(12px);
+      background: rgba(15, 23, 42, 0.8);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+    }
+
+    .logo-container {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .logo-icon {
+      width: 36px;
+      height: 36px;
+      background: linear-gradient(135deg, var(--accent-indigo), var(--accent-blue));
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: bold;
+      font-size: 1.2rem;
+      box-shadow: 0 4px 12px rgba(99, 102, 241, 0.4);
+    }
+
+    h1 {
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    .badge-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.35rem 0.85rem;
+      background: rgba(34, 197, 94, 0.1);
+      border: 1px solid rgba(34, 197, 94, 0.3);
+      color: #4ade80;
+      border-radius: 9999px;
+      font-size: 0.85rem;
+      font-weight: 500;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      background-color: var(--accent-green);
+      border-radius: 50%;
+      box-shadow: 0 0 8px var(--accent-green);
+    }
+
+    main {
+      flex: 1;
+      max-width: 1100px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 2rem;
+      display: flex;
+      flex-direction: column;
+      gap: 2rem;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1.5rem;
+    }
+
+    @media (max-width: 768px) {
+      .grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 16px;
+      padding: 1.75rem;
+      backdrop-filter: blur(16px);
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.2);
+    }
+
+    .card-title {
+      font-size: 1.1rem;
+      font-weight: 600;
+      margin-bottom: 1.25rem;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      color: var(--text-main);
+    }
+
+    .form-group {
+      margin-bottom: 1.25rem;
+    }
+
+    label {
+      display: block;
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: var(--text-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    input, textarea, select {
+      width: 100%;
+      padding: 0.75rem 1rem;
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      color: var(--text-main);
+      font-size: 0.95rem;
+      transition: all 0.2s ease;
+    }
+
+    input:focus, textarea:focus, select:focus {
+      outline: none;
+      border-color: var(--accent-indigo);
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.25);
+    }
+
+    .help-text {
+      font-size: 0.75rem;
+      color: #64748b;
+      margin-top: 0.35rem;
+    }
+
+    .button-group {
+      display: flex;
+      gap: 1rem;
+      margin-top: 1.5rem;
+    }
+
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      padding: 0.75rem 1.5rem;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      transition: all 0.2s ease;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent-indigo), var(--accent-blue));
+      color: white;
+      box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+    }
+
+    .btn-primary:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 6px 20px rgba(99, 102, 241, 0.5);
+    }
+
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-main);
+      border: 1px solid var(--border-color);
+    }
+
+    .btn-secondary:hover {
+      background: rgba(255, 255, 255, 0.15);
+    }
+
+    .code-block {
+      background: rgba(15, 23, 42, 0.8);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 1rem;
+      font-family: monospace;
+      font-size: 0.85rem;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin-top: 0.5rem;
+      position: relative;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 2rem;
+      right: 2rem;
+      padding: 1rem 1.5rem;
+      background: var(--bg-card);
+      border: 1px solid var(--accent-indigo);
+      border-radius: 12px;
+      color: var(--text-main);
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+      display: none;
+      align-items: center;
+      gap: 0.75rem;
+      z-index: 1000;
+      animation: fadeIn 0.3s ease;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="logo-container">
+      <div class="logo-icon">TP</div>
+      <div>
+        <h1>DeepSeek Tool Proxy</h1>
+        <div style="font-size: 0.75rem; color: var(--text-muted);">多协议与 Tool Calling 代理控制台</div>
+      </div>
+    </div>
+    <div class="badge-status">
+      <div class="dot"></div>
+      <span id="service-status">服务运行中</span>
+    </div>
+  </header>
+
+  <main>
+    <div class="grid-2">
+      <!-- 代理服务器设置 -->
+      <div class="card">
+        <div class="card-title">⚙️ 基础与上游设置</div>
+        
+        <div class="form-group">
+          <label for="upstream_base_url">上游 Base URL (DeepSeek/LLM API地址)</label>
+          <input type="text" id="upstream_base_url" placeholder="http://10.240.232.106:9600 或 http://127.0.0.1:8000">
+          <div class="help-text">底层不支持 Tool Calling 或原生协议的目标模型 API 根路径</div>
+        </div>
+
+        <div class="form-group">
+          <label for="upstream_api_key">上游 API Key (可选)</label>
+          <input type="password" id="upstream_api_key" placeholder="如上游需要 Authorization 请在此填写">
+        </div>
+
+        <div class="form-group">
+          <label for="upstream_proxy">上游网络代理 (可选 / 如 http://127.0.0.1:7890)</label>
+          <input type="text" id="upstream_proxy" placeholder="例如 http://127.0.0.1:7890">
+          <div class="help-text">用于穿透机房专网，支持 HTTP / SOCKS5 代理；留空则直接直连</div>
+        </div>
+
+        <div class="form-group">
+          <label for="default_model">默认模型名称 (Default Model)</label>
+          <input type="text" id="default_model" placeholder="deepseek-chat 或 dsv4">
+          <div class="help-text">请求未指定模型时使用的默认模型标识</div>
+        </div>
+
+        <div class="form-group">
+          <label for="timeout_seconds">请求超时时间 (秒)</label>
+          <input type="number" id="timeout_seconds" placeholder="600">
+        </div>
+
+        <div class="form-group">
+          <label for="context_length">上下文窗口大小 (Context Length)</label>
+          <input type="number" id="context_length" placeholder="1048576">
+          <div class="help-text">DeepSeek-V4-Flash 原生 1M 上下文：1048576 (供智能体/客户端读取与防护)</div>
+        </div>
+
+        <div class="form-group">
+          <label for="max_output_tokens">最大输出 Tokens (Max Output Tokens)</label>
+          <input type="number" id="max_output_tokens" placeholder="393216">
+          <div class="help-text">DeepSeek-V4-Flash 原生 384K 输出上限：393216 (未指定 max_tokens 时自动填充防止截断)</div>
+        </div>
+      </div>
+
+      <!-- 代理服务端口与密钥 -->
+      <div class="card">
+        <div class="card-title">🔒 代理访问控制</div>
+
+        <div class="form-group">
+          <label for="proxy_port">代理服务监听端口 (Port)</label>
+          <input type="number" id="proxy_port" placeholder="5002">
+          <div class="help-text">修改端口后需要重启代理服务生效</div>
+        </div>
+
+        <div class="form-group">
+          <label for="proxy_host">监听主机地址 (Host)</label>
+          <input type="text" id="proxy_host" placeholder="0.0.0.0">
+          <div class="help-text">0.0.0.0 允许局域网访问；127.0.0.1 仅本机访问</div>
+        </div>
+
+        <div class="form-group">
+          <label for="proxy_api_keys">允许的代理 API Keys (逗号分隔)</label>
+          <textarea id="proxy_api_keys" rows="3" placeholder="sk-tool-proxy-secret, sk-another-key"></textarea>
+          <div class="help-text">为空则不进行 API Key 鉴权；可输入多个用逗号隔开</div>
+        </div>
+
+        <div class="form-group" style="margin-top: 1.5rem; display: flex; align-items: center; gap: 0.75rem;">
+          <input type="checkbox" id="auto_start" style="width: 18px; height: 18px; cursor: pointer; accent-color: var(--accent-indigo);">
+          <label for="auto_start" style="margin-bottom: 0; cursor: pointer; color: var(--text-main); font-weight: 600;">🚀 开机自动启动并在后台托盘静默运行</label>
+        </div>
+        <div class="form-group" style="margin-top: 0.85rem; display: flex; align-items: center; gap: 0.75rem;">
+          <input type="checkbox" id="enable_auto_repair" style="width: 18px; height: 18px; cursor: pointer; accent-color: var(--accent-indigo);">
+          <label for="enable_auto_repair" style="margin-bottom: 0; cursor: pointer; color: var(--text-main); font-weight: 600;">🛠️ 工具调用异常自动纠错重试 (Schema 校验 + 自修正)</label>
+        </div>
+        <div class="form-group" style="margin-top: 0.85rem; display: flex; align-items: center; gap: 0.75rem;">
+          <input type="checkbox" id="enable_builtin_websearch" style="width: 18px; height: 18px; cursor: pointer; accent-color: var(--accent-indigo);">
+          <label for="enable_builtin_websearch" style="margin-bottom: 0; cursor: pointer; color: var(--text-main); font-weight: 600;">🌐 无外部工具时自动启用代理内置联网搜索 (WebSearch / WebFetch)</label>
+        </div>
+      </div>
+    </div>
+
+
+    <!-- 操作按钮区 -->
+    <div style="display: flex; justify-content: flex-end; gap: 1rem;">
+      <button class="btn-secondary" onclick="testUpstream()">⚡ 测试上游连接</button>
+      <button class="btn-primary" onclick="saveConfig()">💾 保存配置并更新</button>
+    </div>
+
+    <!-- 客户端接入使用指引 -->
+    <div class="card">
+      <div class="card-title">📖 客户端接入快速配置</div>
+      
+      <div class="grid-2">
+        <div>
+          <label>1. Claude Code / Anthropic SDK</label>
+          <div class="code-block" id="claude-env">export ANTHROPIC_BASE_URL="http://127.0.0.1:5002"
+export ANTHROPIC_API_KEY="sk-tool-proxy-secret"</div>
+        </div>
+        <div>
+          <label>2. OpenAI SDK / Cursor / Roo Code</label>
+          <div class="code-block" id="openai-env">Base URL: http://127.0.0.1:5002/v1
+API Key: sk-tool-proxy-secret</div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div id="toast" class="toast">
+    <span id="toast-message">操作成功</span>
+  </div>
+
+  <script>
+    async function loadConfig() {
+      try {
+        const res = await fetch('/api/config');
+        if (!res.ok) throw new Error('获取配置失败');
+        const data = await res.json();
+        
+        document.getElementById('upstream_base_url').value = data.upstream_base_url || '';
+        document.getElementById('upstream_api_key').value = data.upstream_api_key || '';
+        document.getElementById('upstream_proxy').value = data.upstream_proxy || '';
+        document.getElementById('default_model').value = data.default_model || '';
+        document.getElementById('timeout_seconds').value = data.timeout_seconds || 600;
+        document.getElementById('context_length').value = data.context_length || 1048576;
+        document.getElementById('max_output_tokens').value = data.max_output_tokens || 393216;
+        document.getElementById('proxy_port').value = data.proxy_port || 5002;
+        document.getElementById('proxy_host').value = data.proxy_host || '0.0.0.0';
+        document.getElementById('proxy_api_keys').value = (data.proxy_api_keys || []).join(', ');
+        document.getElementById('auto_start').checked = Boolean(data.auto_start);
+        document.getElementById('enable_auto_repair').checked = data.enable_auto_repair !== false;
+        document.getElementById('enable_builtin_websearch').checked = Boolean(data.enable_builtin_websearch);
+
+        updateEnvGuide(data.proxy_port, (data.proxy_api_keys || [])[0] || 'sk-tool-proxy-secret');
+      } catch (err) {
+        showToast('加载配置失败: ' + err.message, true);
+      }
+    }
+
+    function updateEnvGuide(port, key) {
+      document.getElementById('claude-env').innerText = 
+        `export ANTHROPIC_BASE_URL="http://127.0.0.1:${port}"\nexport ANTHROPIC_API_KEY="${key}"`;
+      document.getElementById('openai-env').innerText = 
+        `Base URL: http://127.0.0.1:${port}/v1\nAPI Key: ${key}`;
+    }
+
+    async function saveConfig() {
+      const keysText = document.getElementById('proxy_api_keys').value;
+      const apiKeys = keysText.split(',').map(k => k.trim()).filter(k => k.length > 0);
+
+      const payload = {
+        upstream_base_url: document.getElementById('upstream_base_url').value.trim(),
+        upstream_api_key: document.getElementById('upstream_api_key').value.trim(),
+        upstream_proxy: document.getElementById('upstream_proxy').value.trim() || null,
+        default_model: document.getElementById('default_model').value.trim(),
+        timeout_seconds: parseInt(document.getElementById('timeout_seconds').value, 10) || 600,
+        context_length: parseInt(document.getElementById('context_length').value, 10) || 1048576,
+        max_output_tokens: parseInt(document.getElementById('max_output_tokens').value, 10) || 393216,
+        proxy_port: parseInt(document.getElementById('proxy_port').value, 10) || 5002,
+        proxy_host: document.getElementById('proxy_host').value.trim(),
+        proxy_api_keys: apiKeys,
+        auto_start: document.getElementById('auto_start').checked,
+        enable_auto_repair: document.getElementById('enable_auto_repair').checked,
+        enable_builtin_websearch: document.getElementById('enable_builtin_websearch').checked
+      };
+
+
+      try {
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+
+        if (!res.ok) throw new Error('保存配置失败');
+        showToast('✅ 配置保存成功并重新加载！');
+        updateEnvGuide(payload.proxy_port, apiKeys[0] || 'sk-tool-proxy-secret');
+      } catch (err) {
+        showToast('❌ 保存配置失败: ' + err.message, true);
+      }
+    }
+
+    async function testUpstream() {
+      const upstreamUrl = document.getElementById('upstream_base_url').value.trim();
+      const apiKey = document.getElementById('upstream_api_key').value.trim();
+      const upstreamProxy = document.getElementById('upstream_proxy').value.trim();
+      
+      showToast('正在测试上游连接...');
+      try {
+        const res = await fetch('/api/test-upstream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ upstream_base_url: upstreamUrl, upstream_api_key: apiKey, upstream_proxy: upstreamProxy })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showToast(`✅ 上游连接成功！延迟: ${data.latency_ms}ms (状态码: ${data.status_code})`);
+        } else {
+          showToast(`⚠️ 上游测试响应失败: ${data.message}`, true);
+        }
+      } catch (err) {
+        showToast('❌ 上游连接测试异常: ' + err.message, true);
+      }
+    }
+
+    function showToast(msg, isError = false) {
+      const toast = document.getElementById('toast');
+      const toastMsg = document.getElementById('toast-message');
+      toastMsg.innerText = msg;
+      toast.style.borderColor = isError ? 'var(--accent-red)' : 'var(--accent-indigo)';
+      toast.style.display = 'flex';
+      setTimeout(() => {
+        toast.style.display = 'none';
+      }, 4000);
+    }
+
+    window.onload = loadConfig;
+  </script>
+</body>
+</html>

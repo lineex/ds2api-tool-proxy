@@ -1,0 +1,17 @@
+{
+  "upstream_base_url": "http://127.0.0.1:8000",
+  "upstream_api_key": "",
+  "upstream_proxy": "",
+  "proxy_port": 5002,
+  "proxy_host": "0.0.0.0",
+  "proxy_api_keys": [
+    "sk-tool-proxy-secret"
+  ],
+  "default_model": "dsv4",
+  "force_default_model": false,
+  "enable_auto_repair": true,
+  "enable_builtin_websearch": false,
+  "context_length": 1048576,
+  "max_output_tokens": 393216,
+  "timeout_seconds": 600
+}

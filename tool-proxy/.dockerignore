@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.git
+.gitignore
+build/
+dist/
+*.spec
+*.bat
+.idea/
+.vscode/
+test_*.py
+

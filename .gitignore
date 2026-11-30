@@ -1,0 +1,44 @@
+# Local agent & IDE state
+.claude/
+.vscode/
+.idea/
+*.iml
+
+# Upstream ds2api runtime / release files at workspace root
+/ds2api.exe
+/config.json
+/config.example.json
+/data/
+/static/
+/.env.example
+/ANTI_BAN_GUIDE.md
+/LICENSE
+/README.MD
+/README.en.md
+/run_with_update.bat
+/sha3_wasm_bg.*.wasm
+/update.ps1
+/version.txt
+
+# Python & tool-proxy secrets / build outputs / personal debug scripts
+__pycache__/
+*.py[cod]
+*.egg-info/
+/tool-proxy/config.json
+/tool-proxy/dist/
+/tool-proxy/build/
+/tool-proxy/read_mihomo_cfg.py
+/tool-proxy/search_harness.py
+/tool-proxy/test_raw.py
+/tool-proxy/test_nas_live.py
+/tool-proxy/test_nas_stream_direct.py
+
+# Android Gradle & local build outputs
+/android-app/.gradle/
+/android-app/local.properties
+/android-app/dist/
+/android-app/**/build/
+*.apk
+*.aab
+*.keystore
+*.jks

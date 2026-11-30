@@ -1,0 +1,13 @@
+services:
+  tool-proxy:
+    build: .
+    image: deepseek-tool-proxy:latest
+    container_name: deepseek-tool-proxy
+    restart: unless-stopped
+    network_mode: "host"
+    volumes:
+      - ./config.json:/app/config.json
+    environment:
+      - UPSTREAM_BASE_URL=${UPSTREAM_BASE_URL:-http://127.0.0.1:8000}
+      - PROXY_PORT=5002
+      - PROXY_HOST=0.0.0.0

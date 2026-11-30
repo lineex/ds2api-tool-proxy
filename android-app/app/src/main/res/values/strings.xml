@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DeepSeek Tool Proxy</string>
+    <string name="notification_channel_name">Tool Proxy 后台服务</string>
+    <string name="notification_channel_desc">保持本地多协议 Tool Calling 代理在后台持续运行</string>
+</resources>

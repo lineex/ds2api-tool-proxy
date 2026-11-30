@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>DeepSeek Tool Proxy - Android</title>
+  <style>
+    :root {
+      --bg-primary: #0f172a;
+      --bg-card: rgba(30, 41, 59, 0.85);
+      --border-color: rgba(255, 255, 255, 0.12);
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent-blue: #38bdf8;
+      --accent-indigo: #6366f1;
+      --accent-green: #22c55e;
+      --accent-amber: #f59e0b;
+      --accent-red: #ef4444;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+
+    body {
+      background-color: var(--bg-primary);
+      background-image:
+        radial-gradient(at 0% 0%, rgba(99, 102, 241, 0.16) 0px, transparent 50%),
+        radial-gradient(at 100% 100%, rgba(56, 189, 248, 0.14) 0px, transparent 50%);
+      color: var(--text-main);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      padding: 1rem 1.15rem;
+      border-bottom: 1px solid var(--border-color);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      background: rgba(15, 23, 42, 0.92);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+    }
+
+    .logo-container {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .logo-icon {
+      width: 36px;
+      height: 36px;
+      background: linear-gradient(135deg, var(--accent-indigo), var(--accent-blue));
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 1rem;
+      flex-shrink: 0;
+    }
+
+    h1 { font-size: 1.05rem; font-weight: 700; }
+    .sub { font-size: 0.72rem; color: var(--text-muted); }
+
+    .badge-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.35rem 0.75rem;
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      color: #4ade80;
+      border-radius: 9999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge-status.stopped {
+      background: rgba(239, 68, 68, 0.12);
+      border-color: rgba(239, 68, 68, 0.35);
+      color: #f87171;
+    }
+
+    .dot {
+      width: 8px;
+      height: 8px;
+      background-color: currentColor;
+      border-radius: 50%;
+    }
+
+    main {
+      flex: 1;
+      max-width: 1000px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+    }
+
+    @media (max-width: 768px) {
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 14px;
+      padding: 1.15rem;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
+    }
+
+    .card-title {
+      font-size: 1rem;
+      font-weight: 700;
+      margin-bottom: 0.9rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .form-group { margin-bottom: 0.9rem; }
+    label {
+      display: block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 0.38rem;
+    }
+
+    input[type="text"], input[type="password"], input[type="number"], textarea {
+      width: 100%;
+      padding: 0.65rem 0.85rem;
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      color: var(--text-main);
+      font-size: 0.92rem;
+    }
+
+    input:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent-indigo);
+    }
+
+    .help-text {
+      font-size: 0.72rem;
+      color: #64748b;
+      margin-top: 0.28rem;
+      line-height: 1.35;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      margin-top: 0.75rem;
+    }
+    .check-row input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--accent-indigo);
+      flex-shrink: 0;
+    }
+    .check-row label {
+      margin: 0;
+      color: var(--text-main);
+      font-size: 0.86rem;
+      cursor: pointer;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+    }
+
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.4rem;
+      padding: 0.68rem 1rem;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      color: white;
+    }
+
+    .btn-primary { background: linear-gradient(135deg, var(--accent-indigo), var(--accent-blue)); flex: 1 1 160px; }
+    .btn-secondary { background: rgba(255, 255, 255, 0.1); border: 1px solid var(--border-color); }
+    .btn-amber { background: rgba(245, 158, 11, 0.2); border: 1px solid rgba(245, 158, 11, 0.45); color: #fcd34d; }
+    .btn-danger { background: rgba(239, 68, 68, 0.2); border: 1px solid rgba(239, 68, 68, 0.45); color: #fca5a5; }
+
+    .addr-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.5rem;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 0.55rem 0.75rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+      color: var(--accent-blue);
+      margin-bottom: 0.5rem;
+      word-break: break-all;
+    }
+
+    .code-block {
+      background: rgba(15, 23, 42, 0.82);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 0.8rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .log-box {
+      background: #020617;
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 0.75rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      line-height: 1.45;
+      color: #38bdf8;
+      height: 190px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 1.25rem;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 0.75rem 1.2rem;
+      background: #1e293b;
+      border: 1px solid var(--accent-indigo);
+      border-radius: 10px;
+      color: var(--text-main);
+      font-size: 0.85rem;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.55);
+      display: none;
+      z-index: 1000;
+      max-width: 90vw;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo-container">
+      <div class="logo-icon">TP</div>
+      <div>
+        <h1>DeepSeek Tool Proxy</h1>
+        <div class="sub">Android 原生多协议代理服务</div>
+      </div>
+    </div>
+    <div class="badge-status" id="status-badge">
+      <div class="dot"></div>
+      <span id="service-status">运行中</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- Android 服务与接入地址 -->
+    <div class="card">
+      <div class="card-title">
+        <span>📱 本机与局域网服务状态</span>
+        <span id="battery-status" style="font-size:0.75rem;color:var(--text-muted);"></span>
+      </div>
+      <div id="addr-list"></div>
+      <div class="btn-row" style="margin-top:0.65rem;">
+        <button class="btn-secondary" onclick="testUpstream()">⚡ 测试上游</button>
+        <button class="btn-secondary" onclick="restartProxy()">🔄 重启服务</button>
+        <button class="btn-amber" id="btn-battery" onclick="requestBattery()">🔋 后台防杀设置</button>
+        <button class="btn-danger" onclick="stopProxy()">⏹ 停止并退出</button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <!-- 基础与上游设置 -->
+      <div class="card">
+        <div class="card-title">⚙️ 基础与上游设置</div>
+        <div class="form-group">
+          <label for="upstream_base_url">上游 Base URL (DeepSeek/LLM 地址)</label>
+          <input type="text" id="upstream_base_url" placeholder="http://127.0.0.1:8000 或局域网模型服务地址">
+          <div class="help-text">目标模型服务根地址，例如内网 vLLM / Ollama / DeepSeek 网关</div>
+        </div>
+        <div class="form-group">
+          <label for="upstream_api_key">上游 API Key (可选)</label>
+          <input type="password" id="upstream_api_key" placeholder="上游需要鉴权时填写">
+        </div>
+        <div class="form-group">
+          <label for="upstream_proxy">上游网络代理 (可选)</label>
+          <input type="text" id="upstream_proxy" placeholder="http://127.0.0.1:7890">
+          <div class="help-text">支持 HTTP / SOCKS5 代理；留空直连</div>
+        </div>
+        <div class="form-group">
+          <label for="default_model">默认模型名称 (Default Model)</label>
+          <input type="text" id="default_model" placeholder="dsv4">
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="timeout_seconds">超时时间 (秒)</label>
+            <input type="number" id="timeout_seconds" placeholder="600">
+          </div>
+          <div class="form-group">
+            <label for="proxy_port">代理监听端口</label>
+            <input type="number" id="proxy_port" placeholder="5002">
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="context_length">上下文窗口</label>
+            <input type="number" id="context_length" placeholder="1048576">
+          </div>
+          <div class="form-group">
+            <label for="max_output_tokens">最大输出 Tokens</label>
+            <input type="number" id="max_output_tokens" placeholder="393216">
+          </div>
+        </div>
+      </div>
+
+      <!-- 代理访问控制与能力增强 -->
+      <div class="card">
+        <div class="card-title">🔒 安全与增强能力开关</div>
+        <div class="form-group">
+          <label for="proxy_host">监听主机地址 (Host)</label>
+          <input type="text" id="proxy_host" placeholder="0.0.0.0">
+          <div class="help-text">0.0.0.0 允许局域网其他设备访问；127.0.0.1 仅限本机</div>
+        </div>
+        <div class="form-group">
+          <label for="proxy_api_keys">允许的代理 API Keys (逗号分隔)</label>
+          <textarea id="proxy_api_keys" rows="2" placeholder="留空表示不校验密钥，多个用逗号隔开"></textarea>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="enable_auto_repair">
+          <label for="enable_auto_repair">🛠️ 工具调用异常自动纠错重试 (Schema 校验 + 自修正)</label>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="enable_builtin_websearch">
+          <label for="enable_builtin_websearch">🌐 无外部工具时启用内置联网搜索 (WebSearch / WebFetch)</label>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="auto_start">
+          <label for="auto_start">🚀 手机开机后自动在后台启动代理服务</label>
+        </div>
+        <div class="btn-row" style="margin-top:1.15rem;">
+          <button class="btn-primary" onclick="saveConfig()">💾 保存配置并立即生效</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 客户端快速接入指引 -->
+    <div class="card">
+      <div class="card-title">📖 客户端接入地址 (OpenAI / Anthropic / Responses)</div>
+      <div class="grid-2">
+        <div>
+          <label>1. 手机端 AI App (RikkaHub / ChatBox / Termux)</label>
+          <div class="code-block" id="openai-env">Base URL: http://127.0.0.1:5002/v1
+API Key: sk-tool-proxy-secret</div>
+        </div>
+        <div>
+          <label>2. Claude Code / Anthropic SDK</label>
+          <div class="code-block" id="claude-env">export ANTHROPIC_BASE_URL="http://127.0.0.1:5002"
+export ANTHROPIC_API_KEY="sk-tool-proxy-secret"</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 实时日志 -->
+    <div class="card">
+      <div class="card-title">
+        <span>📜 实时运行日志</span>
+        <button class="btn-secondary" style="padding:0.3rem 0.65rem;font-size:0.75rem;" onclick="clearLogs()">🧹 清空</button>
+      </div>
+      <div class="log-box" id="log-box">正在加载日志...</div>
+    </div>
+  </main>
+
+  <div id="toast" class="toast"><span id="toast-message"></span></div>
+
+  <script>
+    const hasBridge = typeof window.AndroidBridge !== 'undefined';
+
+    function copyAddr(text) {
+      if (hasBridge && window.AndroidBridge.copyText) {
+        window.AndroidBridge.copyText(text);
+        return;
+      }
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(text).then(() => showToast('已复制: ' + text));
+      } else {
+        showToast(text);
+      }
+    }
+
+    async function loadConfig() {
+      try {
+        const res = await fetch('/api/config');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        document.getElementById('upstream_base_url').value = data.upstream_base_url || '';
+        document.getElementById('upstream_api_key').value = data.upstream_api_key || '';
+        document.getElementById('upstream_proxy').value = data.upstream_proxy || '';
+        document.getElementById('default_model').value = data.default_model || 'dsv4';
+        document.getElementById('timeout_seconds').value = data.timeout_seconds || 600;
+        document.getElementById('context_length').value = data.context_length || 1048576;
+        document.getElementById('max_output_tokens').value = data.max_output_tokens || 393216;
+        document.getElementById('proxy_port').value = data.proxy_port || 5002;
+        document.getElementById('proxy_host').value = data.proxy_host || '0.0.0.0';
+        document.getElementById('proxy_api_keys').value = (data.proxy_api_keys || []).join(', ');
+        document.getElementById('enable_auto_repair').checked = data.enable_auto_repair !== false;
+        document.getElementById('enable_builtin_websearch').checked = Boolean(data.enable_builtin_websearch);
+        document.getElementById('auto_start').checked = Boolean(data.auto_start);
+
+        const firstKey = (data.proxy_api_keys || [])[0] || 'any-key';
+        updateEnvGuide(data.proxy_port || 5002, firstKey);
+      } catch (err) {
+        showToast('加载配置失败: ' + err.message, true);
+      }
+    }
+
+    function updateEnvGuide(port, key) {
+      document.getElementById('openai-env').innerText =
+        `Base URL: http://127.0.0.1:${port}/v1\nAPI Key: ${key}`;
+      document.getElementById('claude-env').innerText =
+        `export ANTHROPIC_BASE_URL="http://127.0.0.1:${port}"\nexport ANTHROPIC_API_KEY="${key}"`;
+    }
+
+    async function saveConfig() {
+      const oldPort = parseInt(document.getElementById('proxy_port').dataset.savedPort || '0', 10);
+      const keysText = document.getElementById('proxy_api_keys').value;
+      const apiKeys = keysText.split(',').map(k => k.trim()).filter(k => k.length > 0);
+      const newPort = parseInt(document.getElementById('proxy_port').value, 10) || 5002;
+
+      const payload = {
+        upstream_base_url: document.getElementById('upstream_base_url').value.trim(),
+        upstream_api_key: document.getElementById('upstream_api_key').value.trim(),
+        upstream_proxy: document.getElementById('upstream_proxy').value.trim() || null,
+        default_model: document.getElementById('default_model').value.trim() || 'dsv4',
+        timeout_seconds: parseInt(document.getElementById('timeout_seconds').value, 10) || 600,
+        context_length: parseInt(document.getElementById('context_length').value, 10) || 1048576,
+        max_output_tokens: parseInt(document.getElementById('max_output_tokens').value, 10) || 393216,
+        proxy_port: newPort,
+        proxy_host: document.getElementById('proxy_host').value.trim() || '0.0.0.0',
+        proxy_api_keys: apiKeys,
+        enable_auto_repair: document.getElementById('enable_auto_repair').checked,
+        enable_builtin_websearch: document.getElementById('enable_builtin_websearch').checked,
+        auto_start: document.getElementById('auto_start').checked
+      };
+
+      try {
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        updateEnvGuide(newPort, apiKeys[0] || 'any-key');
+        if (oldPort && oldPort !== newPort && hasBridge) {
+          showToast('✅ 配置已保存，端口变更将自动重启服务...');
+          window.AndroidBridge.startOrRestartService();
+        } else {
+          showToast('✅ 配置已保存并立即生效');
+        }
+        document.getElementById('proxy_port').dataset.savedPort = String(newPort);
+      } catch (err) {
+        showToast('❌ 保存失败: ' + err.message, true);
+      }
+    }
+
+    async function testUpstream() {
+      showToast('正在测试上游连接...');
+      try {
+        const res = await fetch('/api/test-upstream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            upstream_base_url: document.getElementById('upstream_base_url').value.trim(),
+            upstream_api_key: document.getElementById('upstream_api_key').value.trim(),
+            upstream_proxy: document.getElementById('upstream_proxy').value.trim()
+          })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          showToast(`✅ 上游连接成功 (${data.latency_ms}ms, HTTP ${data.status_code})`);
+        } else {
+          showToast(`❌ 上游异常: ${data.message}`, true);
+        }
+      } catch (err) {
+        showToast('❌ 测试出错: ' + err.message, true);
+      }
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch('/api/service/status');
+        if (!res.ok) throw new Error();
+        const st = await res.json();
+        const badge = document.getElementById('status-badge');
+        const label = document.getElementById('service-status');
+        if (st.running) {
+          badge.classList.remove('stopped');
+          label.innerText = '运行中 :' + st.port;
+        } else {
+          badge.classList.add('stopped');
+          label.innerText = '未启动';
+        }
+        document.getElementById('proxy_port').dataset.savedPort = String(st.port);
+
+        const addrs = [st.local_url].concat(st.lan_urls || []).filter(Boolean);
+        const listEl = document.getElementById('addr-list');
+        listEl.innerHTML = addrs.map((a, idx) =>
+          `<div class="addr-pill">
+             <span>${idx === 0 ? '本机' : '局域网'}: ${a}/v1</span>
+             <button class="btn-secondary" style="padding:0.25rem 0.6rem;font-size:0.75rem;" onclick="copyAddr('${a}/v1')">复制</button>
+           </div>`
+        ).join('');
+
+        const logBox = document.getElementById('log-box');
+        const wasBottom = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 24;
+        logBox.textContent = (st.logs || []).join('\n') || '(暂无日志输出)';
+        if (wasBottom) logBox.scrollTop = logBox.scrollHeight;
+
+        if (hasBridge && window.AndroidBridge.isIgnoringBatteryOptimizations) {
+          const okBat = window.AndroidBridge.isIgnoringBatteryOptimizations();
+          document.getElementById('battery-status').innerText = okBat ? '已允许后台常驻' : '建议关闭省电限制';
+        }
+      } catch (_) {}
+    }
+
+    async function clearLogs() {
+      try {
+        await fetch('/api/service/logs/clear', { method: 'POST' });
+        refreshStatus();
+      } catch (_) {}
+    }
+
+    async function restartProxy() {
+      showToast('正在重启代理服务...');
+      if (hasBridge && window.AndroidBridge.startOrRestartService) {
+        window.AndroidBridge.startOrRestartService();
+      } else {
+        await fetch('/api/service/restart', { method: 'POST' });
+      }
+      setTimeout(refreshStatus, 1000);
+    }
+
+    async function stopProxy() {
+      if (hasBridge && window.AndroidBridge.stopServiceAndExit) {
+        window.AndroidBridge.stopServiceAndExit();
+      } else {
+        await fetch('/api/service/stop', { method: 'POST' });
+        showToast('已发送停止请求');
+      }
+    }
+
+    function requestBattery() {
+      if (hasBridge && window.AndroidBridge.requestIgnoreBatteryOptimizations) {
+        window.AndroidBridge.requestIgnoreBatteryOptimizations();
+      } else {
+        showToast('请在手机应用内使用电池优化设置');
+      }
+    }
+
+    let toastTimer;
+    function showToast(msg, isError = false) {
+      const toast = document.getElementById('toast');
+      document.getElementById('toast-message').innerText = msg;
+      toast.style.borderColor = isError ? 'var(--accent-red)' : 'var(--accent-indigo)';
+      toast.style.display = 'block';
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { toast.style.display = 'none'; }, 3600);
+    }
+
+    loadConfig();
+    refreshStatus();
+    setInterval(refreshStatus, 2500);
+  </script>
+</body>
+</html>

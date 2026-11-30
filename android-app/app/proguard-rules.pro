@@ -1,0 +1,4 @@
+-keep class com.ds2api.toolproxy.** { *; }
+-dontwarn io.ktor.**
+-dontwarn kotlinx.atomicfu.**
+-dontwarn org.slf4j.**
