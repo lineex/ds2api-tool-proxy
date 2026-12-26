@@ -137,7 +137,7 @@ data class Tool(
     val parameters: JSONObject? = null,
     val strict: Boolean? = null,
 ) {
-    fun getFunction(): ToolFunction {
+    fun resolvedFunction(): ToolFunction {
         if (function != null) return function
         return ToolFunction(
             name = name?.takeIf { it.isNotBlank() } ?: type.ifBlank { "unknown_tool" },

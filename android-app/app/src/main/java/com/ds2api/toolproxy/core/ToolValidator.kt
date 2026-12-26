@@ -129,7 +129,7 @@ object ToolValidator {
 
         val toolMap = LinkedHashMap<String, JSONObject>()
         for (t in tools) {
-            val fn = t.getFunction()
+            val fn = t.resolvedFunction()
             if (fn.name.isNotEmpty()) {
                 toolMap[fn.name] = fn.parameters ?: JSONObject()
             }
@@ -231,7 +231,7 @@ object ToolValidator {
         val schemaHint = buildString {
             if (!tools.isNullOrEmpty() && !failedToolNames.isNullOrEmpty()) {
                 val wanted = failedToolNames.toSet()
-                val matched = tools.map { it.getFunction() }.filter { it.name in wanted }.take(4)
+                val matched = tools.map { it.resolvedFunction() }.filter { it.name in wanted }.take(4)
                 if (matched.isNotEmpty()) {
                     append("\nRelevant tool schema(s):\n")
                     for (fn in matched) {

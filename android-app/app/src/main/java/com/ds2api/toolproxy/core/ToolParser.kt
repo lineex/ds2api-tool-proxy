@@ -564,7 +564,7 @@ object ToolParser {
         if (tools.isNullOrEmpty()) return exactMap to normMap
 
         for (t in tools) {
-            val fn = t.getFunction()
+            val fn = t.resolvedFunction()
             if (fn.name.isEmpty()) continue
             val params = fn.parameters ?: JSONObject()
             val entry = fn.name to params
@@ -1109,7 +1109,7 @@ object ToolParser {
             }
         }
         if (tools != null && tools.size == 1) {
-            val fn = tools[0].getFunction()
+            val fn = tools[0].resolvedFunction()
             if (fn.name.isNotEmpty()) return fn.name
         }
         return null

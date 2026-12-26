@@ -244,7 +244,7 @@ Rules:
         val toolDefs = ArrayList<String>(tools.size)
 
         for (t in tools) {
-            val fn = t.getFunction()
+            val fn = t.resolvedFunction()
             val toolInfo = JSONObject()
             toolInfo.put("name", fn.name)
             toolInfo.put("description", fn.description)
