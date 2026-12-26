@@ -1224,6 +1224,109 @@ class TestV2ThinkingLongContextAndModernAgents(unittest.TestCase):
             proxy.stream_upstream_lines = orig_proxy_fn
             responses_handler.stream_upstream_lines = orig_resp_fn
 
+    def test_context_too_large_http_413_500_200_inline_and_system_tools_compaction(self):
+        from context_manager import (
+            compact_messages_for_context,
+            estimate_messages_tokens,
+            estimate_payload_bytes,
+            strip_oversized_base64,
+        )
+        from http_client import (
+            is_context_limit_error,
+            extract_numeric_context_limits,
+            adjust_payload_for_token_limit_error,
+            _extract_inline_stream_error,
+            record_upstream_limits,
+            get_effective_input_cap,
+            clear_upstream_limits,
+        )
+
+        # 1. Broad detection of "too large" / HTTP 413 / HTTP 500 / Chinese / non-context exclusion
+        self.assertTrue(is_context_limit_error(413, "Request Entity Too Large"))
+        self.assertTrue(is_context_limit_error(400, "context too large"))
+        self.assertTrue(is_context_limit_error(400, "http: request body too large"))
+        self.assertTrue(is_context_limit_error(500, "upstream error: 上下文 too large"))
+        self.assertTrue(is_context_limit_error(400, "prompt is too long: 215000 tokens > 200000 maximum"))
+        self.assertFalse(is_context_limit_error(401, "invalid_api_key"))
+        self.assertFalse(is_context_limit_error(429, "rate_limit exceeded: too many requests"))
+
+        # 2. Numeric limit extraction across provider formats
+        self.assertEqual(extract_numeric_context_limits("prompt is too long: 215000 tokens > 200000 maximum"), (200000, 215000))
+        self.assertEqual(extract_numeric_context_limits("Request too large. Limit 128000, Requested 156000"), (128000, 156000))
+        self.assertEqual(extract_numeric_context_limits("Prompt length (180000) exceeds max_model_len (131072)"), (131072, 180000))
+        self.assertEqual(extract_numeric_context_limits("最大上下文为 65536"), (65536, None))
+
+        # 3. Inline HTTP 200 JSON/SSE error extraction
+        self.assertIn("too large", _extract_inline_stream_error('data: {"error": {"message": "context too large"}}'))
+        self.assertIn("too large", _extract_inline_stream_error('{"error": "request body too large"}'))
+        self.assertIsNone(_extract_inline_stream_error('data: {"choices": [{"delta": {"content": "hello"}}]}'))
+
+        # 4. Giant base64 URI stripped safely
+        b64_text = "Check this image: data:image/png;base64," + ("A" * 5000) + " end."
+        cleaned_b64 = strip_oversized_base64(b64_text)
+        self.assertIn("Base64 payload omitted", cleaned_b64)
+        self.assertLess(len(cleaned_b64), 200)
+
+        # 5. Huge recent tool output + massive system prompt with verbose <tools> must compact strictly under budget
+        verbose_tools = [
+            Tool(
+                type="function",
+                function=ToolFunction(
+                    name=f"mcp_tool_{i}",
+                    description="Very verbose tool description explaining lots of things. " * 20,
+                    parameters={
+                        "type": "object",
+                        "title": f"Tool{i}Input",
+                        "properties": {
+                            "path": {"type": "string", "description": "Path to target resource " * 15, "examples": ["/a/b/c"]},
+                            "mode": {"type": "string", "enum": ["read", "write"]},
+                        },
+                        "required": ["path"],
+                    },
+                ),
+            )
+            for i in range(15)
+        ]
+        sys_prompt = ("PROJECT GUIDE:\n" + ("Detailed repo architecture note.\n" * 600)) + "\n\n" + format_tools_as_xml_prompt(verbose_tools)
+        recent_giant_tool_out = "FILE_HEAD\n" + ("def foo(): return 42\n" * 4000) + "FILE_TAIL"
+        msgs = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": "Inspect big file"},
+            {"role": "assistant", "content": '<tool_calls><invoke name="mcp_tool_0"><parameter name="path">big.py</parameter></invoke></tool_calls>'},
+            {"role": "user", "content": f'<tool_response name="mcp_tool_0">\n{recent_giant_tool_out}\n</tool_response>'},
+        ]
+        compacted, changed = compact_messages_for_context(msgs, max_input_tokens=4000, max_payload_bytes=20000, force_shrink=True)
+        self.assertTrue(changed)
+        self.assertLessEqual(estimate_messages_tokens(compacted), 4000)
+        self.assertLessEqual(estimate_payload_bytes(compacted), 20000)
+        # <tools> block & tool name must survive system compaction
+        self.assertIn("<tools>", compacted[0]["content"])
+        self.assertIn("mcp_tool_0", compacted[0]["content"])
+        self.assertIn("FILE_HEAD", compacted[-1]["content"])
+
+        # 6. Multi-round reactive self-healing on unnumbered HTTP 413 "too large" shrinks monotonically
+        payload = {"model": "dsv4", "max_tokens": 65536, "messages": msgs}
+        prev_bytes = estimate_payload_bytes(payload["messages"])
+        for attempt_i in range(3):
+            ok = adjust_payload_for_token_limit_error(
+                payload,
+                "413 Request Entity Too Large: http: request body too large",
+                status_code=413,
+                shrink_attempt=attempt_i,
+            )
+            self.assertTrue(ok)
+            cur_bytes = estimate_payload_bytes(payload["messages"])
+            self.assertLess(cur_bytes, prev_bytes)
+            prev_bytes = cur_bytes
+
+        # 7. Adaptive learned upstream ceiling memory
+        clear_upstream_limits()
+        record_upstream_limits("http://mock-up:9600/v1/chat/completions", "dsv4", max_input_tokens=48000, max_body_bytes=180000)
+        eff_toks, eff_bytes = get_effective_input_cap("http://mock-up:9600/v1/chat/completions", "dsv4", 1040384)
+        self.assertEqual(eff_toks, 48000)
+        self.assertEqual(eff_bytes, 180000)
+        clear_upstream_limits()
+
 
 if __name__ == "__main__":
     unittest.main()

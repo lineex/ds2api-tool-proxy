@@ -15,7 +15,7 @@ from tool_validator import is_tool_choice_none
 from web_search_executor import BUILTIN_WEBSEARCH_TOOLS
 from agent_loop import iter_agent_events, lines_to_events
 from proxy import build_upstream_urls, map_model_name, _extract_chunk_fields, compute_effective_max_tokens
-from http_client import stream_upstream_lines
+from http_client import stream_upstream_lines, get_effective_input_cap
 from context_manager import estimate_tokens, estimate_messages_tokens
 from metrics import metrics, proxy_log
 
@@ -238,8 +238,10 @@ async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[
         f"Tools: {len(openai_tools)}, Thinking: {thinking_effort if thinking_enabled else 'off'}"
     )
 
+    upstream_url, fallback_url = build_upstream_urls(config.upstream_base_url)
+
     ctx_limit = max(8192, int(getattr(config, "context_length", 1048576) or 1048576))
-    soft_input_cap = max(4096, ctx_limit - 8192)
+    soft_input_cap, _ = get_effective_input_cap(upstream_url, target_model, max(4096, ctx_limit - 8192))
 
     converted_msgs, _ = convert_anthropic_messages(raw_messages, raw_system)
     chat_msgs = [ChatMessage(role=m["role"], content=m["content"]) for m in converted_msgs]
@@ -254,8 +256,6 @@ async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[
         enable_context_compression=bool(getattr(config, "enable_context_compression", True)),
         max_input_tokens=soft_input_cap,
     )
-
-    upstream_url, fallback_url = build_upstream_urls(config.upstream_base_url)
 
     headers = {"Content-Type": "application/json"}
     if config.upstream_api_key:

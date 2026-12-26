@@ -7,7 +7,7 @@ from prompt_injector import (
     build_thinking_prompt,
     build_response_format_prompt,
 )
-from context_manager import compact_messages_for_context
+from context_manager import compact_messages_for_context, strip_oversized_base64
 from metrics import metrics, proxy_log
 
 
@@ -28,40 +28,44 @@ def extract_text_from_content(content: Union[str, List[Any], Any]) -> str:
     if content is None or content == "":
         return ""
     if isinstance(content, str):
-        return content
+        return strip_oversized_base64(content)
     if isinstance(content, list):
         parts = []
         for p in content:
             if isinstance(p, str):
-                parts.append(p)
+                parts.append(strip_oversized_base64(p))
             elif isinstance(p, dict):
                 p_type = p.get("type", "")
                 if "text" in p and isinstance(p["text"], str):
-                    parts.append(p["text"])
+                    parts.append(strip_oversized_base64(p["text"]))
                 elif p_type == "tool_reference" and p.get("tool_name"):
                     parts.append(f"[Tool Reference: {p['tool_name']}]")
-                elif p_type in ("image", "image_url", "input_image"):
-                    parts.append("[Image]")
-                elif p_type == "document":
+                elif p_type in ("image", "image_url", "input_image", "audio", "input_audio", "video"):
+                    parts.append(f"[{p_type.replace('_', ' ').title()}]")
+                elif p_type in ("document", "file", "input_file"):
                     src = p.get("source") or {}
                     if isinstance(src, dict) and isinstance(src.get("data"), str) and src.get("media_type", "").startswith("text/"):
-                        parts.append(src["data"])
+                        parts.append(strip_oversized_base64(src["data"]))
                     else:
-                        title = p.get("title") or "Document"
+                        title = p.get("title") or p.get("filename") or "Document"
                         parts.append(f"[Document: {title}]")
                 else:
                     try:
-                        parts.append(json.dumps(p, ensure_ascii=False))
+                        dumped = strip_oversized_base64(json.dumps(p, ensure_ascii=False))
+                        if len(dumped) > 8000 and ("base64" in dumped.lower() or "file_data" in dumped.lower()):
+                            parts.append(f"[{p_type or 'Media'} payload omitted]")
+                        else:
+                            parts.append(dumped)
                     except Exception:
                         parts.append(str(p))
             else:
-                parts.append(str(p))
+                parts.append(strip_oversized_base64(str(p)))
         return "\n".join(parts)
     if isinstance(content, dict):
         if "text" in content and isinstance(content["text"], str):
-            return content["text"]
-        return json.dumps(content, ensure_ascii=False)
-    return str(content)
+            return strip_oversized_base64(content["text"])
+        return strip_oversized_base64(json.dumps(content, ensure_ascii=False))
+    return strip_oversized_base64(str(content))
 
 
 def _escape_nested_tool_response_tags(text: str) -> str:

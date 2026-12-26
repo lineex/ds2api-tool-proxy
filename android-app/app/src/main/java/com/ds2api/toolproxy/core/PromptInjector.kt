@@ -222,14 +222,29 @@ Rules:
         return instruction to disableParallel
     }
 
-    private fun cleanSchemaForPrompt(schema: JSONObject?): JSONObject {
+    private fun cleanSchemaForPrompt(schema: JSONObject?, slim: Boolean = false, depth: Int = 0): JSONObject {
         val cleaned = JSONObject()
         if (schema == null) return cleaned
+        val dropKeys = if (slim) setOf("\$schema", "\$id", "\$comment", "title", "examples") else setOf("\$schema", "\$id", "\$comment")
         val keys = schema.keys()
         while (keys.hasNext()) {
             val k = keys.next()
-            if (k != "\$schema") {
-                cleaned.put(k, schema.get(k))
+            if (k in dropKeys) continue
+            val v = schema.get(k)
+            when {
+                slim && k == "description" && v is String && v.length > 180 ->
+                    cleaned.put(k, v.take(180).trimEnd() + "...")
+                slim && v is JSONObject && depth < 6 ->
+                    cleaned.put(k, cleanSchemaForPrompt(v, slim = true, depth = depth + 1))
+                slim && v is JSONArray && depth < 6 -> {
+                    val newArr = JSONArray()
+                    for (i in 0 until v.length()) {
+                        val item = v.get(i)
+                        newArr.put(if (item is JSONObject) cleanSchemaForPrompt(item, slim = true, depth = depth + 1) else item)
+                    }
+                    cleaned.put(k, newArr)
+                }
+                else -> cleaned.put(k, v)
             }
         }
         return cleaned
@@ -241,14 +256,16 @@ Rules:
         parallelToolCalls: Boolean? = null,
     ): String {
         val compact = tools.size > 6
+        val slim = tools.size > 12
         val toolDefs = ArrayList<String>(tools.size)
 
         for (t in tools) {
             val fn = t.resolvedFunction()
+            val desc = if (slim && fn.description.length > 360) fn.description.take(360).trimEnd() + "..." else fn.description
             val toolInfo = JSONObject()
             toolInfo.put("name", fn.name)
-            toolInfo.put("description", fn.description)
-            toolInfo.put("parameters", cleanSchemaForPrompt(fn.parameters))
+            toolInfo.put("description", desc)
+            toolInfo.put("parameters", cleanSchemaForPrompt(fn.parameters, slim = slim))
             if (fn.strict == true) toolInfo.put("strict", true)
             toolDefs.add(if (compact) toolInfo.toString() else toolInfo.toString(2))
         }

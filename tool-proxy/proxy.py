@@ -10,7 +10,7 @@ from tool_parser import strip_all_tool_tags
 from tool_validator import is_tool_choice_none
 from web_search_executor import BUILTIN_WEBSEARCH_TOOLS
 from agent_loop import iter_agent_events, lines_to_events
-from http_client import stream_upstream_lines
+from http_client import stream_upstream_lines, get_effective_input_cap
 from context_manager import estimate_messages_tokens
 from metrics import metrics, proxy_log
 
@@ -238,7 +238,8 @@ async def handle_chat_completion(
         headers["Authorization"] = auth_header
 
     ctx_limit = max(8192, int(getattr(config, "context_length", 1048576) or 1048576))
-    soft_input_cap = max(4096, ctx_limit - 8192)
+    target_model = map_model_name(request.model)
+    soft_input_cap, _ = get_effective_input_cap(primary_url, target_model, max(4096, ctx_limit - 8192))
 
     converted_messages = convert_messages(
         messages=request.messages,

@@ -6,6 +6,7 @@ import com.ds2api.toolproxy.core.ContextManager
 import com.ds2api.toolproxy.core.MessageConverter
 import com.ds2api.toolproxy.core.PromptInjector
 import com.ds2api.toolproxy.core.ToolValidator
+import com.ds2api.toolproxy.core.UpstreamHttpClient
 import com.ds2api.toolproxy.core.WebSearchExecutor
 import com.ds2api.toolproxy.model.AgentEvent
 import com.ds2api.toolproxy.model.ChatCompletionRequest
@@ -358,7 +359,11 @@ object ResponsesHandler {
             configThinkingMode = cfg.thinkingMode,
             configDefaultEffort = cfg.defaultReasoningEffort,
         )
-        val softInputCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
+        val (softInputCap, _) = UpstreamHttpClient.getEffectiveInputCap(
+            upstreamUrl,
+            targetModel,
+            maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192),
+        )
 
         val convertedMsgs = MessageConverter.convertMessages(
             messages = chatReq.messages,

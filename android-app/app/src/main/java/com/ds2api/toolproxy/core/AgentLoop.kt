@@ -126,8 +126,16 @@ object AgentLoop {
             val roundHasTools = effectiveHasTools && !isContinuationTurn
 
             if (cfg.enableContextCompression) {
-                val softCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
-                val (compacted, changed) = ContextManager.compactMessagesForContext(currMessages, softCap)
+                val (softCap, learnedBytes) = UpstreamHttpClient.getEffectiveInputCap(
+                    upstreamUrl,
+                    payload.optString("model", cfg.defaultModel),
+                    maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192),
+                )
+                val (compacted, changed) = ContextManager.compactMessagesForContext(
+                    messages = currMessages,
+                    maxInputTokens = softCap,
+                    maxPayloadBytes = learnedBytes,
+                )
                 if (changed) currMessages = compacted
             }
 

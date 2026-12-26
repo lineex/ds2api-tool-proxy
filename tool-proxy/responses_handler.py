@@ -18,7 +18,7 @@ from proxy import (
     compute_effective_max_tokens,
     _extract_chunk_fields,
 )
-from http_client import stream_upstream_lines
+from http_client import stream_upstream_lines, get_effective_input_cap
 from context_manager import estimate_tokens, estimate_messages_tokens
 from metrics import metrics, proxy_log
 
@@ -410,7 +410,7 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
     effective_tools = parsed_tools or (BUILTIN_WEBSEARCH_TOOLS if builtin_websearch_active else None)
 
     ctx_limit = max(8192, int(getattr(config, "context_length", 1048576) or 1048576))
-    soft_input_cap = max(4096, ctx_limit - 8192)
+    soft_input_cap, _ = get_effective_input_cap(upstream_url, target_model, max(4096, ctx_limit - 8192))
 
     converted_msgs = convert_messages(
         chat_req.messages,

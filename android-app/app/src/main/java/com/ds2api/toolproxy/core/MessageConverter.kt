@@ -11,45 +11,53 @@ object MessageConverter {
 
     fun extractTextFromContent(content: Any?): String {
         if (content == null || content === JSONObject.NULL || content == "") return ""
-        if (content is String) return content
+        if (content is String) return ContextManager.stripOversizedBase64(content)
         if (content is JSONArray) {
             val parts = ArrayList<String>(content.length())
             for (i in 0 until content.length()) {
                 val p = content.get(i)
                 when (p) {
-                    is String -> parts.add(p)
+                    is String -> parts.add(ContextManager.stripOversizedBase64(p))
                     is JSONObject -> {
                         val pType = p.optStringOrNull("type") ?: ""
                         val text = p.optStringOrNull("text")
                         when {
-                            text != null -> parts.add(text)
+                            text != null -> parts.add(ContextManager.stripOversizedBase64(text))
                             pType == "tool_reference" && !p.optStringOrNull("tool_name").isNullOrEmpty() ->
                                 parts.add("[Tool Reference: ${p.optStringOrNull("tool_name")}]")
-                            pType in setOf("image", "image_url", "input_image") -> parts.add("[Image]")
-                            pType == "document" -> {
+                            pType in setOf("image", "image_url", "input_image", "audio", "input_audio", "video") ->
+                                parts.add("[${pType.replace('_', ' ')}]")
+                            pType in setOf("document", "file", "input_file") -> {
                                 val src = p.optJSONObject("source")
                                 val mt = src?.optStringOrNull("media_type") ?: ""
                                 val data = src?.optStringOrNull("data")
                                 if (data != null && mt.startsWith("text/")) {
-                                    parts.add(data)
+                                    parts.add(ContextManager.stripOversizedBase64(data))
                                 } else {
-                                    parts.add("[Document: ${p.optStringOrNull("title") ?: "Document"}]")
+                                    parts.add("[Document: ${p.optStringOrNull("title") ?: p.optStringOrNull("filename") ?: "Document"}]")
                                 }
                             }
-                            else -> parts.add(p.toString())
+                            else -> {
+                                val dumped = ContextManager.stripOversizedBase64(p.toString())
+                                if (dumped.length > 8000 && ("base64" in dumped.lowercase() || "file_data" in dumped.lowercase())) {
+                                    parts.add("[${pType.ifEmpty { "Media" }} payload omitted]")
+                                } else {
+                                    parts.add(dumped)
+                                }
+                            }
                         }
                     }
-                    else -> parts.add(p.toString())
+                    else -> parts.add(ContextManager.stripOversizedBase64(p.toString()))
                 }
             }
             return parts.joinToString("\n")
         }
         if (content is JSONObject) {
             val t = content.optStringOrNull("text")
-            if (t != null) return t
-            return content.toString()
+            if (t != null) return ContextManager.stripOversizedBase64(t)
+            return ContextManager.stripOversizedBase64(content.toString())
         }
-        return content.toString()
+        return ContextManager.stripOversizedBase64(content.toString())
     }
 
     fun escapeNestedToolResponseTags(text: String): String {

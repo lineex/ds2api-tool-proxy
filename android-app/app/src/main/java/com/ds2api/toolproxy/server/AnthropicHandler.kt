@@ -7,6 +7,7 @@ import com.ds2api.toolproxy.core.MessageConverter
 import com.ds2api.toolproxy.core.PromptInjector
 import com.ds2api.toolproxy.core.ToolParser
 import com.ds2api.toolproxy.core.ToolValidator
+import com.ds2api.toolproxy.core.UpstreamHttpClient
 import com.ds2api.toolproxy.core.WebSearchExecutor
 import com.ds2api.toolproxy.model.AgentEvent
 import com.ds2api.toolproxy.model.ChatMessage
@@ -239,7 +240,12 @@ object AnthropicHandler {
             configDefaultEffort = cfg.defaultReasoningEffort,
         )
 
-        val softInputCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
+        val (upstreamUrl, fallbackUrl) = OpenAiHandler.buildUpstreamUrls(cfg.upstreamBaseUrl)
+        val (softInputCap, _) = UpstreamHttpClient.getEffectiveInputCap(
+            upstreamUrl,
+            targetModel,
+            maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192),
+        )
         val chatMsgs = convertAnthropicMessages(rawMessages, rawSystem)
         val finalMsgs = MessageConverter.convertMessages(
             messages = chatMsgs,
@@ -252,8 +258,6 @@ object AnthropicHandler {
             enableContextCompression = cfg.enableContextCompression,
             maxInputTokens = softInputCap,
         )
-
-        val (upstreamUrl, fallbackUrl) = OpenAiHandler.buildUpstreamUrls(cfg.upstreamBaseUrl)
         val headers = HashMap<String, String>()
         headers["Content-Type"] = "application/json"
         if (cfg.upstreamApiKey.isNotEmpty()) {

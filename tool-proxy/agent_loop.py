@@ -18,6 +18,7 @@ from web_search_executor import (
 )
 from message_converter import serialize_param_value
 from context_manager import dedup_continuation_prefix, compact_messages_for_context
+from http_client import get_effective_input_cap
 from metrics import metrics, proxy_log
 
 
@@ -179,8 +180,16 @@ async def iter_agent_events(
             # Proactive context safety on multi-round loops (search/repair/continue)
             if bool(getattr(config, "enable_context_compression", True)):
                 ctx_limit = max(8192, int(getattr(config, "context_length", 1048576) or 1048576))
-                soft_input_cap = max(4096, ctx_limit - 8192)
-                curr_messages, compacted_now = compact_messages_for_context(curr_messages, max_input_tokens=soft_input_cap)
+                soft_input_cap, learned_bytes = get_effective_input_cap(
+                    upstream_url,
+                    str(payload.get("model") or config.default_model or ""),
+                    max(4096, ctx_limit - 8192),
+                )
+                curr_messages, compacted_now = compact_messages_for_context(
+                    curr_messages,
+                    max_input_tokens=soft_input_cap,
+                    max_payload_bytes=learned_bytes,
+                )
                 if compacted_now:
                     metrics.inc("context_compressions")
 

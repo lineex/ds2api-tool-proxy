@@ -241,10 +241,25 @@ def _parse_tool_choice(
     return instruction, disable_parallel
 
 
-def _clean_schema_for_prompt(schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _clean_schema_for_prompt(schema: Optional[Dict[str, Any]], slim: bool = False, depth: int = 0) -> Dict[str, Any]:
     if not isinstance(schema, dict):
         return {}
-    return {k: v for k, v in schema.items() if k != "$schema"}
+    drop_keys = {"$schema", "$id", "$comment"}
+    if slim:
+        drop_keys.update({"title", "examples"})
+    out: Dict[str, Any] = {}
+    for k, v in schema.items():
+        if k in drop_keys:
+            continue
+        if slim and k == "description" and isinstance(v, str) and len(v) > 180:
+            out[k] = v[:180].rstrip() + "..."
+        elif slim and isinstance(v, dict) and depth < 6:
+            out[k] = _clean_schema_for_prompt(v, slim=True, depth=depth + 1)
+        elif slim and isinstance(v, list) and depth < 6:
+            out[k] = [_clean_schema_for_prompt(x, slim=True, depth=depth + 1) if isinstance(x, dict) else x for x in v]
+        else:
+            out[k] = v
+    return out
 
 
 def format_tools_as_xml_prompt(
@@ -254,13 +269,17 @@ def format_tools_as_xml_prompt(
 ) -> str:
     tools_def = []
     compact = len(tools) > 6
+    slim = len(tools) > 12
 
     for t in tools:
         fn = t.get_function() if hasattr(t, "get_function") else t.function
+        desc = fn.description or ""
+        if slim and len(desc) > 360:
+            desc = desc[:360].rstrip() + "..."
         tool_info: Dict[str, Any] = {
             "name": fn.name,
-            "description": fn.description or "",
-            "parameters": _clean_schema_for_prompt(fn.parameters),
+            "description": desc,
+            "parameters": _clean_schema_for_prompt(fn.parameters, slim=slim),
         }
         if getattr(fn, "strict", None) is True:
             tool_info["strict"] = True

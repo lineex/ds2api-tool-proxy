@@ -9,6 +9,7 @@ import com.ds2api.toolproxy.core.MessageConverter
 import com.ds2api.toolproxy.core.PromptInjector
 import com.ds2api.toolproxy.core.ToolParser
 import com.ds2api.toolproxy.core.ToolValidator
+import com.ds2api.toolproxy.core.UpstreamHttpClient
 import com.ds2api.toolproxy.core.WebSearchExecutor
 import com.ds2api.toolproxy.model.AgentEvent
 import com.ds2api.toolproxy.model.ChatCompletionRequest
@@ -271,7 +272,12 @@ object OpenAiHandler {
             headers["Authorization"] = authHeader
         }
 
-        val softInputCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
+        val targetModel = mapModelName(request.model)
+        val (softInputCap, _) = UpstreamHttpClient.getEffectiveInputCap(
+            primaryUrl,
+            targetModel,
+            maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192),
+        )
         val convertedMsgs = MessageConverter.convertMessages(
             messages = request.messages,
             tools = effectiveTools,
