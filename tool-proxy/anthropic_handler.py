@@ -1,16 +1,25 @@
-import time
 import uuid
 import json
 from typing import List, Dict, Any, AsyncGenerator, Optional, Tuple
 from config import config
 from models import Tool, ToolFunction, ChatMessage, ToolCall
-from message_converter import convert_messages, serialize_param_value, extract_text_from_content, _escape_nested_tool_response_tags
+from message_converter import (
+    convert_messages,
+    serialize_param_value,
+    extract_text_from_content,
+    _escape_nested_tool_response_tags,
+)
+from prompt_injector import resolve_thinking_config
 from tool_parser import strip_all_tool_tags
 from tool_validator import is_tool_choice_none
 from web_search_executor import BUILTIN_WEBSEARCH_TOOLS
 from agent_loop import iter_agent_events, lines_to_events
 from proxy import build_upstream_urls, map_model_name, _extract_chunk_fields, compute_effective_max_tokens
 from http_client import stream_upstream_lines
+from context_manager import estimate_tokens, estimate_messages_tokens
+from metrics import metrics, proxy_log
+
+ANTHROPIC_ARG_CHUNK_SIZE = 4096
 
 
 def generate_anthropic_id(prefix: str = "msg") -> str:
@@ -30,9 +39,49 @@ def convert_anthropic_tools_to_openai(anthropic_tools: List[Dict[str, Any]]) -> 
             if "web_search" in t_type or name == "web_search":
                 desc = desc or "Search the web for information."
                 schema = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+            elif "web_fetch" in t_type or name == "web_fetch":
+                desc = desc or "Fetch webpage content by URL."
+                schema = {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
             elif "bash" in t_type:
-                desc = desc or "Execute a bash command."
-                schema = {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+                desc = desc or "Execute a bash shell command."
+                schema = {"type": "object", "properties": {"command": {"type": "string"}, "restart": {"type": "boolean"}}, "required": ["command"]}
+            elif "text_editor" in t_type or "str_replace" in name:
+                desc = desc or "View, create, or edit files with string replacements."
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "enum": ["view", "create", "str_replace", "insert", "undo_edit"]},
+                        "path": {"type": "string"},
+                        "file_text": {"type": "string"},
+                        "old_str": {"type": "string"},
+                        "new_str": {"type": "string"},
+                        "insert_line": {"type": "integer"},
+                        "view_range": {"type": "array", "items": {"type": "integer"}},
+                    },
+                    "required": ["command", "path"],
+                }
+            elif "computer" in t_type:
+                desc = desc or "Control computer GUI actions."
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string"},
+                        "coordinate": {"type": "array", "items": {"type": "integer"}},
+                        "text": {"type": "string"},
+                    },
+                    "required": ["action"],
+                }
+            elif "memory" in t_type:
+                desc = desc or "Read or write persistent memory files."
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "path": {"type": "string"},
+                        "file_text": {"type": "string"},
+                    },
+                    "required": ["command"],
+                }
             else:
                 schema = {"type": "object", "properties": {}}
         openai_tools.append(
@@ -42,6 +91,7 @@ def convert_anthropic_tools_to_openai(anthropic_tools: List[Dict[str, Any]]) -> 
                     name=name,
                     description=desc,
                     parameters=schema,
+                    strict=at.get("strict"),
                 ),
             )
         )
@@ -89,9 +139,9 @@ def convert_anthropic_messages(
                 b_type = block.get("type")
                 if b_type == "text":
                     text_blocks.append(block.get("text", ""))
-                elif b_type == "thinking":
+                elif b_type in ("thinking", "redacted_thinking"):
                     continue
-                elif b_type == "tool_use":
+                elif b_type in ("tool_use", "server_tool_use", "mcp_tool_use"):
                     t_id = block.get("id", "")
                     t_name = block.get("name", "")
                     if t_id and t_name:
@@ -108,16 +158,23 @@ def convert_anthropic_messages(
                         tool_use_invokes.append(f'<invoke name="{t_name}">\n{params_body}\n</invoke>')
                     else:
                         tool_use_invokes.append(f'<invoke name="{t_name}"></invoke>')
-                elif b_type == "tool_result":
+                elif b_type in ("tool_result", "web_search_tool_result", "web_fetch_tool_result", "mcp_tool_result"):
                     t_id = block.get("tool_use_id", "")
-                    t_name = tool_id_to_name.get(t_id, "unknown_tool")
+                    t_name = tool_id_to_name.get(t_id, b_type.replace("_tool_result", "") if b_type != "tool_result" else "unknown_tool")
                     res_content = extract_text_from_content(block.get("content", ""))
                     res_content = _escape_nested_tool_response_tags(res_content)
                     err_attr = ' status="error"' if block.get("is_error") else ""
                     tool_res_xml = f'<tool_response name="{t_name}" id="{t_id}"{err_attr}>\n{res_content}\n</tool_response>'
                     text_blocks.append(tool_res_xml)
-                elif b_type in ("image", "document"):
-                    text_blocks.append(f"[{b_type.capitalize()}]")
+                elif b_type == "document":
+                    src = block.get("source") or {}
+                    if isinstance(src, dict) and isinstance(src.get("data"), str) and str(src.get("media_type", "")).startswith("text/"):
+                        title = block.get("title") or "Document"
+                        text_blocks.append(f"[Document: {title}]\n{src['data']}")
+                    else:
+                        text_blocks.append("[Document]")
+                elif b_type == "image":
+                    text_blocks.append("[Image]")
 
             if tool_use_invokes:
                 xml_block = "<tool_calls>\n" + "\n".join(tool_use_invokes) + "\n</tool_calls>"
@@ -129,12 +186,12 @@ def convert_anthropic_messages(
 
 
 def handle_anthropic_count_tokens(body: Dict[str, Any]) -> Dict[str, int]:
-    """Lightweight token estimator for Claude Code /v1/messages/count_tokens."""
+    """CJK + code aware token estimator for Claude Code /v1/messages/count_tokens."""
     raw_messages = body.get("messages", [])
     raw_system = body.get("system")
     raw_tools = body.get("tools", [])
-    total_chars = len(json.dumps({"system": raw_system, "messages": raw_messages, "tools": raw_tools}, ensure_ascii=False))
-    return {"input_tokens": max(1, total_chars // 3)}
+    total = estimate_tokens(raw_system) + estimate_tokens(raw_messages) + estimate_tokens(raw_tools)
+    return {"input_tokens": max(1, total)}
 
 
 async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[str] = None):
@@ -144,6 +201,8 @@ async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[
     raw_system = body.get("system")
     raw_tools = body.get("tools", [])
     raw_tool_choice = body.get("tool_choice")
+    raw_thinking = body.get("thinking")
+    raw_output_config = body.get("output_config")
     stream = body.get("stream", False)
 
     parallel_tool_calls: Optional[bool] = None
@@ -159,6 +218,29 @@ async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[
     )
     effective_tools = openai_tools or (BUILTIN_WEBSEARCH_TOOLS if builtin_websearch_active else [])
 
+    thinking_enabled, thinking_effort, thinking_budget = resolve_thinking_config(
+        model=model,
+        thinking=raw_thinking if isinstance(raw_thinking, dict) else None,
+        output_config=raw_output_config if isinstance(raw_output_config, dict) else None,
+        config_thinking_mode=getattr(config, "thinking_mode", "auto"),
+        config_default_effort=getattr(config, "default_reasoning_effort", "high"),
+    )
+
+    metrics.record_request(
+        protocol="anthropic",
+        model=model,
+        stream=bool(stream),
+        tools_count=len(openai_tools),
+        thinking_effort=thinking_effort if thinking_enabled else "off",
+    )
+    proxy_log(
+        f"[Anthropic] Messages request -> Model: {model}, Stream: {stream}, "
+        f"Tools: {len(openai_tools)}, Thinking: {thinking_effort if thinking_enabled else 'off'}"
+    )
+
+    ctx_limit = max(8192, int(getattr(config, "context_length", 1048576) or 1048576))
+    soft_input_cap = max(4096, ctx_limit - 8192)
+
     converted_msgs, _ = convert_anthropic_messages(raw_messages, raw_system)
     chat_msgs = [ChatMessage(role=m["role"], content=m["content"]) for m in converted_msgs]
     final_msgs = convert_messages(
@@ -166,6 +248,11 @@ async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[
         tools=effective_tools,
         tool_choice=raw_tool_choice,
         parallel_tool_calls=parallel_tool_calls,
+        thinking_enabled=thinking_enabled,
+        thinking_effort=thinking_effort,
+        thinking_budget=thinking_budget,
+        enable_context_compression=bool(getattr(config, "enable_context_compression", True)),
+        max_input_tokens=soft_input_cap,
     )
 
     upstream_url, fallback_url = build_upstream_urls(config.upstream_base_url)
@@ -186,7 +273,11 @@ async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[
         "stop": body.get("stop_sequences"),
         "stream": True,
     }
+    if thinking_enabled and thinking_effort and isinstance(raw_thinking, dict):
+        payload["reasoning_effort"] = "high" if thinking_effort == "max" else thinking_effort
     payload = {k: v for k, v in payload.items() if v is not None}
+
+    est_input_tokens = estimate_messages_tokens(final_msgs)
 
     events_gen = iter_agent_events(
         upstream_url=upstream_url,
@@ -204,15 +295,16 @@ async def handle_anthropic_messages(body: Dict[str, Any], auth_header: Optional[
     )
 
     if not stream:
-        return await _assemble_anthropic_from_events(events_gen, model, bool(effective_tools))
+        return await _assemble_anthropic_from_events(events_gen, model, bool(effective_tools), est_input_tokens=est_input_tokens)
 
-    return _render_anthropic_stream(events_gen, model)
+    return _render_anthropic_stream(events_gen, model, est_input_tokens=est_input_tokens)
 
 
 async def _assemble_anthropic_from_events(
     events_gen: AsyncGenerator[Tuple[str, Any], None],
     model: str,
     has_tools: bool,
+    est_input_tokens: int = 20,
 ) -> Dict[str, Any]:
     content_parts: List[str] = []
     reasoning_parts: List[str] = []
@@ -224,6 +316,8 @@ async def _assemble_anthropic_from_events(
         if kind == "meta":
             if val.get("usage"):
                 usage_data = val["usage"]
+        elif kind == "ping":
+            continue
         elif kind == "reasoning":
             reasoning_parts.append(val)
         elif kind == "text":
@@ -269,10 +363,11 @@ async def _assemble_anthropic_from_events(
     if not anthropic_content:
         anthropic_content.append({"type": "text", "text": ""})
 
-    prompt_tokens = usage_data.get("prompt_tokens") or 20
+    prompt_tokens = usage_data.get("prompt_tokens") or est_input_tokens or 20
     completion_tokens = usage_data.get("completion_tokens") or max(
-        1, (len(clean_text) + len(final_reasoning) + len(json.dumps(anthropic_content, ensure_ascii=False))) // 4
+        1, (len(clean_text) + len(final_reasoning) + len(json.dumps(anthropic_content, ensure_ascii=False))) // 3
     )
+    metrics.record_usage(prompt_tokens, completion_tokens)
 
     return {
         "id": generate_anthropic_id("msg"),
@@ -285,6 +380,8 @@ async def _assemble_anthropic_from_events(
         "usage": {
             "input_tokens": prompt_tokens,
             "output_tokens": completion_tokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
         },
     }
 
@@ -292,6 +389,7 @@ async def _assemble_anthropic_from_events(
 async def _render_anthropic_stream(
     events_gen: AsyncGenerator[Tuple[str, Any], None],
     model: str,
+    est_input_tokens: int = 10,
 ) -> AsyncGenerator[str, None]:
     msg_id = generate_anthropic_id("msg")
 
@@ -305,7 +403,12 @@ async def _render_anthropic_stream(
             "content": [],
             "stop_reason": None,
             "stop_sequence": None,
-            "usage": {"input_tokens": 10, "output_tokens": 0},
+            "usage": {
+                "input_tokens": est_input_tokens,
+                "output_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
         },
     }
     yield f"event: message_start\ndata: {json.dumps(start_evt, ensure_ascii=False)}\n\n"
@@ -332,6 +435,8 @@ async def _render_anthropic_stream(
         if kind == "meta":
             if val.get("usage"):
                 usage_data = val["usage"]
+        elif kind == "ping":
+            yield f"event: ping\ndata: {json.dumps({'type': 'ping'})}\n\n"
         elif kind == "reasoning":
             total_chars += len(val)
             if active_block != "thinking":
@@ -365,7 +470,12 @@ async def _render_anthropic_stream(
                 total_chars += len(args_json)
                 tool_use_id = tc.id
                 yield f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': block_index, 'content_block': {'type': 'tool_use', 'id': tool_use_id, 'name': tc.function.name, 'input': {}}})}\n\n"
-                yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'input_json_delta', 'partial_json': args_json}}, ensure_ascii=False)}\n\n"
+                if len(args_json) <= ANTHROPIC_ARG_CHUNK_SIZE:
+                    yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'input_json_delta', 'partial_json': args_json}}, ensure_ascii=False)}\n\n"
+                else:
+                    for pos in range(0, len(args_json), ANTHROPIC_ARG_CHUNK_SIZE):
+                        piece = args_json[pos : pos + ANTHROPIC_ARG_CHUNK_SIZE]
+                        yield f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': block_index, 'delta': {'type': 'input_json_delta', 'partial_json': piece}}, ensure_ascii=False)}\n\n"
                 yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': block_index})}\n\n"
                 block_index += 1
 
@@ -391,7 +501,9 @@ async def _render_anthropic_stream(
     elif final_finish == "length":
         stop_reason = "max_tokens"
 
-    out_tokens = usage_data.get("completion_tokens") or max(1, total_chars // 4)
+    in_tokens = usage_data.get("prompt_tokens") or est_input_tokens or 10
+    out_tokens = usage_data.get("completion_tokens") or max(1, total_chars // 3)
+    metrics.record_usage(in_tokens, out_tokens)
     yield f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason, 'stop_sequence': None}, 'usage': {'output_tokens': out_tokens}})}\n\n"
     yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
 

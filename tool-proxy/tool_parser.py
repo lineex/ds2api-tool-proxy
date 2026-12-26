@@ -13,14 +13,14 @@ def generate_call_id() -> str:
 
 def extract_reasoning_and_content(text: str) -> Tuple[Optional[str], str]:
     """
-    Extracts reasoning/thinking blocks (<think>...</think> or <reasoning>...</reasoning>).
+    Extracts reasoning/thinking blocks (<think>, <reasoning>, <thought>, <|thought|>).
     Returns (reasoning_content, remaining_text).
     """
     if not text:
         return None, ""
 
     reasoning_parts = []
-    pattern = r"<(?:think|reasoning)>([\s\S]*?)(?:</(?:think|reasoning)>|$)"
+    pattern = r"<(?:think|reasoning|thought|[|｜]thought[|｜])>([\s\S]*?)(?:</(?:think|reasoning|thought|[|｜]thought[|｜])>|$)"
 
     for match in re.finditer(pattern, text, flags=re.IGNORECASE):
         r_text = match.group(1).strip()

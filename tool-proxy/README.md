@@ -1,126 +1,63 @@
-# Tool Calling & Multi-Protocol Proxy for Local DeepSeek API
+# DeepSeek Tool Calling & Multi-Protocol Agent Proxy (v2.0)
 
-本代理服务用于为你机房部署的本地 DeepSeek 模型（或任意不支持原生 Tool Calling 的模型）添加全套 **Tool Calling**、**Anthropic (Claude) 协议** 以及 **OpenAI Responses API 协议** 支持。同时支持 Windows 桌面运行与飞牛 NAS (fnOS / Docker) 容器化部署。
+本代理为本地部署的 DeepSeek 模型（如 DeepSeek-V4-Flash / V3 / R1 / vLLM / SGLang / Ollama 等）提供全套**最新 Agent 工具调用规范**、**深度思考增强**、**1M 超长上下文防溢出与长文本无缝自动续写**，以及 **OpenAI Chat / OpenAI Responses / Anthropic Messages 三协议全兼容**。
 
----
-
-## 🌟 核心特性与架构优化
-
-- 🛠️ **全套 Tool Calling 原生解析引擎**：
-  - 自动识别并提取 XML (`<tool_calls>`, `<invoke>`)、DeepSeek 原生格式 (`<｜tool calls begin｜>...`)、Hermes/Qwen JSON、代码块 JSON 等多形态工具调用。
-  - 支持多参数复杂数据类型自动反序列化（数字、负浮点数、布尔值、嵌套 JSON 对象、列表）。
-  - 支持多轮工具调用闭环与自动合并连续工具返回，严格匹配大模型对话交替轮次规范。
-  - 支持 `<think>...</think>` 推理内容与工具调用的清晰解耦与实时流式折叠推送 (`reasoning_content` / Anthropic `thinking` 块)。
-- 🔄 **三协议无缝兼容**：
-  - **OpenAI Chat Completions** (`/v1/chat/completions`)：流式与非流式全支持，流式输出自动填充每个工具项的 `index`，兼容 Cursor、Roo Code、Chatbox、Cherry Studio 等。
-  - **Anthropic Claude Messages** (`/v1/messages` / `/anthropic/v1/messages`)：无缝支持 Claude Code 与 Anthropic SDK，提供 `tool_use`、`tool_result` 及 `thinking` 原生块。
-  - **OpenAI Responses API** (`/v1/responses`)：支持新一代 Responses 格式，含 `function_call_output` 输入解析与标准事件流。
-- ⚡ **超弹性双向流驱动架构**：
-  - 针对机房部署的 vLLM / MTP Speculative 推理后端优化，使用线程流适配器保障网络抗抖动，彻底杜绝 `WinError 10054`、连接过早重置及网关超时问题。
-  - 自动规避局域网/IDC 私网 IP 被系统本地代理/VPN 意外拦截的问题 (`trust_env=False`)。
-- 🖥️ **全平台部署支持**：
-  - **飞牛 NAS (fnOS)**：提供一键部署脚本、`Dockerfile` 及 `docker-compose.yml`，一键部署在 NAS Docker 编排中。
-  - **Windows 独立 EXE 软件**：内置暗色调图形化控制界面，提供可视化状态监控、托盘驻留与开机自启。
-  - **网页 Web 控制台**：访问 `http://<IP>:5002/admin` 即可在线热更新配置。
+同时提供 **Windows 独立桌面软件 (EXE)**、**Docker / 飞牛 NAS 容器部署** 与 **Android 原生 Kotlin APK (`android-app/`)**。
 
 ---
 
-## 🚀 部署至飞牛 NAS (192.168.1.100)
+## 🌟 v2.0 核心能力总览
 
-### 方式一：使用一键自动化部署脚本（推荐）
+### 1. 最新 Agent 协议与工具调用全兼容
+- **OpenAI Chat Completions** (`/v1/chat/completions`, `/v1/models`)：支持 `tools`、`tool_choice`、`parallel_tool_calls`、`reasoning_effort`、`reasoning`、`enable_thinking`、`response_format` (`json_schema` / `json_object`)，大参数（如 50KB 代码文件）自动分块平滑流式下发。
+- **Anthropic Messages** (`/v1/messages`, `/anthropic/v1/messages`, `/v1/messages/count_tokens`)：兼容 Claude Code、Anthropic SDK，支持 `thinking: {type: "enabled"|"adaptive"|"disabled", budget_tokens}`、`output_config.effort`、内置工具 Schema（`text_editor_*` / `str_replace_editor`、`bash_*`、`web_search_*`、`web_fetch_*`、`computer_*`、`memory_*`）、`redacted_thinking` 与 `cache_control` 字段兼容。
+- **OpenAI Responses API** (`/v1/responses`, `/v1/responses/{id}`, `/v1/responses/{id}/input_items`, `/v1/responses/input_tokens`)：兼容 Codex CLI 与 OpenAI Agents SDK，支持 `previous_response_id`、`reasoning.summary` 事件流（`response.reasoning_summary_text.delta/done`）、`text.format` 结构化输出，以及 `custom`（如 `apply_patch`）、`shell` / `local_shell` 工具调用。
+- **多形态容错解析 + 深度 Schema 校验自修正**：
+  - 兼容 XML `<tool_calls>`、DeepSeek 原生标记、DSML、Qwen/Mistral/JSON 代码块围栏、截断 JSON 闭合、词序颠倒/拼写模糊匹配及 `enum` 吸附。
+  - 深层校验 `required`、JSON 类型（含 `bool` 与 `int` 严格区分）、`enum`、`minimum`/`maximum`、`minItems` 与畸形 XML 抢救；校验失败自动携带精确 Schema 反馈发起多轮自修正重试（默认最多 2 次）。
+  - 无外部工具时可选开启零依赖代理内置 `WebSearch / WebFetch` 多轮联网闭环（客户端自带 `tools` 时自动让渡执行权）。
 
-在你的本地终端或命令行中执行：
+### 2. 深度思考增强 (`thinking_mode` / `default_reasoning_effort`)
+- 支持全局模式 `auto` / `always` / `off` 与强度 `low` / `medium` / `high` / `max`，自动衔接客户端 `reasoning_effort`、`thinking`、`output_config.effort`、`enable_thinking` 参数（上游若报 HTTP 400 不支持推理字段则自动降级剥离重试）。
+- 兼容 `<think>`、`<reasoning>`、`<thought>`、`<|thought|>` 多种思考标签，并具备**未闭合 `<think>` 抢救机制**：若模型在思考中忘记写 `</think>` 直接发起 `<tool_calls>`，流式状态机会自动闭合思考块并精准解析工具调用。
+
+### 3. 长文本与 1M 超长上下文韧性 (`context_manager.py`)
+- **DeepSeek-V4-Flash 原生规格默认护航**：默认 `context_length = 1048576` (1M)、`max_output_tokens = 393216` (384K)，内置中英文+代码感知的精确 Token 估算器。
+- **主动 + 被动双层长上下文防溢出压缩 (`enable_context_compression`)**：
+  - 主动压缩：永不破坏系统提示词与最新对话，按阶段对历史冗长 `<tool_response>` 执行首尾保留折叠、必要时汇总最早中间轮次。
+  - 被动恢复：若上游真实窗口小于配置并抛出 HTTP 400 `maximum context length` / `context_length_exceeded`，代理自动解析真实上限、即时压缩历史消息并重试，避免 Agent 长会话崩溃。
+- **长文本截断无缝自动续写 (`enable_auto_continue`)**：纯长文本生成触顶（`finish_reason == "length"`）时自动发起续写轮次，并在拼接处进行智能前缀重叠去重（最高默认 3 轮）。
+- **流式心跳保活 (`enable_sse_keepalive`)**：在 1M 上下文 Prefill 或长时间深度思考静默期间定时下发 SSE 心跳（OpenAI/Responses `: keep-alive`、Anthropic `event: ping`），防止客户端超时断流。
+
+### 4. 可视化控制台与实时监控
+- 网页后台 (`http://127.0.0.1:5002/admin`)：实时指标卡片（总请求/活跃流/工具解析/自动纠错/长文本续写/上下文压缩/估算 Token）、实时日志面板、上游测速、一键“思考 + Tool Calling”端到端诊断按钮及全项配置热更新。
+- 桌面端 GUI (`gui_app.py` / `ToolProxy.exe`)：支持启动后自动最小化到系统托盘、Windows 开机自启与全配置项管理。
+
+---
+
+## 💻 快速运行与打包
+
 ```bash
-python deploy_fnos.py <NAS用户名> [NAS密码]
+# 1. 复制配置模板并修改上游地址
+cp config.example.json config.json
+
+# 2. 启动桌面 GUI 控制台（自动托盘驻留）
+python gui_app.py
+
+# 3. 无界面命令行模式
+python main.py
+
+# 4. 运行完整自动化测试套件
+python -m unittest test_suite.py test_leak_prevention.py test_agent_resilience.py -v
+
+# 5. 编译 Windows 独立 EXE
+python build_exe.py
 ```
-脚本会自动：
-1. 打包最新代理服务代码及配置文件
-2. 通过 SSH/SFTP 上传至飞牛 NAS (`192.168.1.100`)
-3. 在 NAS 上自动执行 `docker compose up -d --build` 构建并启动容器
-4. 验证局域网健康状态并输出所有访问端点
 
-### 方式二：飞牛 NAS Web 界面 (Docker 编排) 部署
-
-1. 打开飞牛 NAS 管理网页：`http://192.168.1.100:5666`
-2. 打开“Docker”应用 -> 点击左侧“项目 (Compose)” -> 点击“创建项目”
-3. 项目名称填写 `deepseek-tool-proxy`，在路径中选择新建一个文件夹（例如 `docker/tool-proxy`）
-4. 将本项目根目录下的 `docker-compose.yml`、`Dockerfile`、`requirements.txt`、`config.json` 以及代码文件放入该目录
-5. 点击“构建并启动”即可在后台运行。
-
-### 方式三：NAS 终端手动部署
-
-登录 NAS 终端后执行：
+### Docker 部署
 ```bash
-mkdir -p /vol1/1000/docker/tool-proxy
-cd /vol1/1000/docker/tool-proxy
-# 上传代码至该目录后执行：
 docker compose up -d --build
 ```
 
----
-
-## 💻 本地 Windows 运行
-
-### 方式一：运行打包好的独立可执行软件 (EXE)
-1. 进入目录 `dist/ToolProxy/` 
-2. 双击运行 **`ToolProxy.exe`**，点击“▶ 启动服务”即可。
-
-### 方式二：命令行启动
-```bash
-# 启动 GUI 界面
-python gui_app.py
-
-# 纯命令行模式运行
-python main.py
-```
-
----
-
-## 🧪 测试套件与验证
-
-本代理内置双层完备测试：
-
-1. **协议单元测试**（测试工具解析、类型还原、多轮对话）：
-```bash
-python test_suite.py
-```
-
-2. **上游真实模型联调测试**（对接机房真实 DeepSeek 模型）：
-```bash
-python test_live_upstream.py
-```
-
----
-
-## ⚙️ 配置文件说明 (`config.json`)
-
-```json
-{
-  "upstream_base_url": "http://10.240.232.106:9600",
-  "upstream_api_key": "",
-  "proxy_port": 5002,
-  "proxy_host": "0.0.0.0",
-  "proxy_api_keys": [
-    "sk-tool-proxy-secret"
-  ],
-  "default_model": "dsv4",
-  "timeout_seconds": 3000
-}
-```
-
----
-
-## 🔌 客户端接入示例
-
-服务部署后，服务地址为 `http://192.168.1.100:5002`（如果运行在飞牛 NAS）或 `http://127.0.0.1:5002`（如果运行在本地电脑）：
-
-### 1. 接入 Claude Code / Anthropic SDK
-```bash
-export ANTHROPIC_BASE_URL="http://192.168.1.100:5002"
-export ANTHROPIC_API_KEY="sk-tool-proxy-secret"
-```
-
-### 2. 接入 Cursor / Roo Code / Cherry Studio / OpenAI SDK
-- **Base URL**: `http://192.168.1.100:5002/v1`
-- **API Key**: `sk-tool-proxy-secret`
-- **模型名称**: `dsv4` 或 `deepseek-chat`
+### Android 原生 APK
+参见仓库根目录的 `android-app/README.md` 与 GitHub Actions 自动构建工作流 `.github/workflows/build-android.yml`。

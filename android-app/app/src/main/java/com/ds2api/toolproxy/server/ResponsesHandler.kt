@@ -2,7 +2,9 @@ package com.ds2api.toolproxy.server
 
 import com.ds2api.toolproxy.config.ConfigManager
 import com.ds2api.toolproxy.core.AgentLoop
+import com.ds2api.toolproxy.core.ContextManager
 import com.ds2api.toolproxy.core.MessageConverter
+import com.ds2api.toolproxy.core.PromptInjector
 import com.ds2api.toolproxy.core.ToolValidator
 import com.ds2api.toolproxy.core.WebSearchExecutor
 import com.ds2api.toolproxy.model.AgentEvent
@@ -55,6 +57,15 @@ object ResponsesHandler {
         existed
     }
 
+    fun handleInputTokens(body: JSONObject): JSONObject {
+        val total = ContextManager.estimateTokens(body.opt("instructions")) +
+            ContextManager.estimateTokens(body.opt("input")) +
+            ContextManager.estimateTokens(body.opt("tools"))
+        return JSONObject()
+            .put("object", "response.input_tokens")
+            .put("input_tokens", maxOf(1, total))
+    }
+
     fun parseResponsesInput(inputData: Any?, instructions: String = ""): List<ChatMessage> {
         val messages = ArrayList<ChatMessage>()
         if (instructions.isNotEmpty()) {
@@ -95,7 +106,15 @@ object ResponsesHandler {
                     val fnArgs = if (rawArgs is JSONObject || rawArgs is JSONArray) rawArgs.toString() else rawArgs.toString()
                     pendingToolCalls.add(ToolCall(id = callId, function = FunctionCall(fnName, fnArgs)))
                 }
-                itemType == "function_call_output" -> {
+                itemType == "custom_tool_call" -> {
+                    val callId = item.optStringOrNull("call_id")
+                        ?: item.optStringOrNull("id")
+                        ?: "call_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                    val fnName = item.optStringOrNull("name") ?: "custom"
+                    val rawIn = item.optStringOrNull("input") ?: ""
+                    pendingToolCalls.add(ToolCall(id = callId, function = FunctionCall(fnName, JSONObject().put("input", rawIn).toString())))
+                }
+                itemType in setOf("function_call_output", "custom_tool_call_output", "local_shell_call_output") -> {
                     flushPendingCalls()
                     val callId = item.optStringOrNull("call_id") ?: ""
                     val rawOut = if (item.has("output") && !item.isNull("output")) item.get("output") else ""
@@ -333,14 +352,26 @@ object ResponsesHandler {
         val hasClientTools = !parsedTools.isNullOrEmpty()
         val builtinWebsearchActive = !hasClientTools && cfg.enableBuiltinWebsearch && !ToolValidator.isToolChoiceNone(toolChoice)
         val effectiveTools = parsedTools ?: if (builtinWebsearchActive) WebSearchExecutor.BUILTIN_WEBSEARCH_TOOLS else null
+        val thinkingCfg = PromptInjector.resolveThinkingConfig(
+            model = requestedModel,
+            reasoning = body.optJSONObject("reasoning"),
+            configThinkingMode = cfg.thinkingMode,
+            configDefaultEffort = cfg.defaultReasoningEffort,
+        )
+        val softInputCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
 
         val convertedMsgs = MessageConverter.convertMessages(
             messages = chatReq.messages,
             tools = effectiveTools,
             toolChoice = chatReq.toolChoice,
             parallelToolCalls = chatReq.parallelToolCalls,
+            thinkingEnabled = thinkingCfg.enabled,
+            thinkingEffort = thinkingCfg.effort,
+            thinkingBudget = thinkingCfg.budgetTokens,
+            enableContextCompression = cfg.enableContextCompression,
+            maxInputTokens = softInputCap,
         )
-        val payload = OpenAiHandler.buildCleanPayload(chatReq, convertedMsgs)
+        val payload = OpenAiHandler.buildCleanPayload(chatReq, convertedMsgs, thinkingCfg.enabled, thinkingCfg.effort)
         payload.put("model", targetModel)
 
         val eventsFlow = AgentLoop.iterAgentEvents(
@@ -487,6 +518,7 @@ object ResponsesHandler {
             if (aborted) return@collect
             when (evt) {
                 is AgentEvent.Meta -> if (evt.usage != null) usageData = evt.usage
+                is AgentEvent.Ping -> emit(": keep-alive\n\n")
                 is AgentEvent.Reasoning -> {
                     closeMessage()
                     if (!reasoningOpen) {

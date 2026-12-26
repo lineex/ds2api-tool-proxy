@@ -30,7 +30,7 @@ object ToolParser {
 
     fun extractReasoningAndContent(text: String): Pair<String?, String> {
         if (text.isEmpty()) return null to ""
-        val pattern = Regex("<(?:think|reasoning)>([\\s\\S]*?)(?:</(?:think|reasoning)>|$)", RegexOption.IGNORE_CASE)
+        val pattern = Regex("<(?:think|reasoning|thought|[|｜]thought[|｜])>([\\s\\S]*?)(?:</(?:think|reasoning|thought|[|｜]thought[|｜])>|$)", RegexOption.IGNORE_CASE)
         val reasoningParts = ArrayList<String>()
         for (m in pattern.findAll(text)) {
             val part = m.groupValues[1].trim()
@@ -438,7 +438,7 @@ object ToolParser {
             var depth = 1
             var inParam = false
             var foundClose = false
-            val afterParamRegex = Regex("^<(?:parameter|param|arg|/invoke|/${Regex.escape(tagUsed)}|<invoke)\\b", RegexOption.IGNORE_CASE)
+            val afterParamRegex = Regex("^<(?:parameter|param|arg|/invoke|/${Regex.escape(tagUsed)}|invoke)\\b", RegexOption.IGNORE_CASE)
 
             for (tm in tagPat.findAll(text, innerStart)) {
                 val isClose = tm.groupValues[1] == "/"

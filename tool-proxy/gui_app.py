@@ -63,9 +63,9 @@ class QueueStdout:
 class ToolProxyGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("DeepSeek Tool Calling Proxy 控制台")
-        self.root.geometry("900x795")
-        self.root.minsize(820, 715)
+        self.root.title("DeepSeek Tool Calling Proxy v2.0 控制台")
+        self.root.geometry("940x860")
+        self.root.minsize(850, 760)
 
         # Apply dark theme palette
         self.bg_color = "#0f172a"
@@ -159,17 +159,21 @@ class ToolProxyGUI:
         self.entry_upstream_key = ttk.Entry(row1, show="*")
         self.entry_upstream_key.pack(side="left", fill="x", expand=True)
 
-        # Row 2: Default Model & Timeout
+        # Row 2: Default Model, Upstream Proxy & Timeout
         row2 = tk.Frame(config_card, bg=self.card_bg)
         row2.pack(fill="x", pady=4)
 
         tk.Label(row2, text="默认模型名称:", bg=self.card_bg, fg=self.text_color, width=15, anchor="w", font=("Microsoft YaHei", 9)).pack(side="left")
-        self.entry_default_model = ttk.Entry(row2)
-        self.entry_default_model.pack(side="left", fill="x", expand=True, padx=(0, 15))
+        self.entry_default_model = ttk.Entry(row2, width=18)
+        self.entry_default_model.pack(side="left", fill="x", expand=True, padx=(0, 12))
 
-        tk.Label(row2, text="超时秒数(s):", bg=self.card_bg, fg=self.text_color, width=12, anchor="w", font=("Microsoft YaHei", 9)).pack(side="left")
-        self.entry_timeout = ttk.Entry(row2)
-        self.entry_timeout.pack(side="left", fill="x", expand=True)
+        tk.Label(row2, text="上游代理:", bg=self.card_bg, fg=self.text_color, width=9, anchor="w", font=("Microsoft YaHei", 9)).pack(side="left")
+        self.entry_upstream_proxy = ttk.Entry(row2, width=20)
+        self.entry_upstream_proxy.pack(side="left", fill="x", expand=True, padx=(0, 12))
+
+        tk.Label(row2, text="超时(s):", bg=self.card_bg, fg=self.text_color, width=8, anchor="w", font=("Microsoft YaHei", 9)).pack(side="left")
+        self.entry_timeout = ttk.Entry(row2, width=8)
+        self.entry_timeout.pack(side="left")
 
         # Row 3: Proxy Port, Proxy Host, Proxy API Keys
         row3 = tk.Frame(config_card, bg=self.card_bg)
@@ -200,6 +204,34 @@ class ToolProxyGUI:
         self.entry_max_output.pack(side="left", padx=(0, 15))
 
         tk.Label(row3b, text="(DeepSeek-V4-Flash: 1M=1048576 / 384K=393216)", bg=self.card_bg, fg="#94a3b8", anchor="w", font=("Microsoft YaHei", 8)).pack(side="left")
+
+        # Row 3c: Thinking Mode & Reasoning Effort
+        row3c = tk.Frame(config_card, bg=self.card_bg)
+        row3c.pack(fill="x", pady=4)
+
+        tk.Label(row3c, text="深度思考模式:", bg=self.card_bg, fg=self.text_color, width=15, anchor="w", font=("Microsoft YaHei", 9)).pack(side="left")
+        self.var_thinking_mode = tk.StringVar(value=getattr(config, "thinking_mode", "auto"))
+        self.combo_thinking_mode = ttk.Combobox(row3c, textvariable=self.var_thinking_mode, values=["auto", "always", "off"], state="readonly", width=12)
+        self.combo_thinking_mode.pack(side="left", padx=(0, 15))
+
+        tk.Label(row3c, text="思考强度:", bg=self.card_bg, fg=self.text_color, width=12, anchor="w", font=("Microsoft YaHei", 9)).pack(side="left")
+        self.var_reasoning_effort = tk.StringVar(value=getattr(config, "default_reasoning_effort", "high"))
+        self.combo_reasoning_effort = ttk.Combobox(row3c, textvariable=self.var_reasoning_effort, values=["low", "medium", "high", "max"], state="readonly", width=12)
+        self.combo_reasoning_effort.pack(side="left", padx=(0, 15))
+
+        self.var_force_model = tk.BooleanVar(value=bool(getattr(config, "force_default_model", False)))
+        tk.Checkbutton(
+            row3c,
+            text="🎯 强制映射到默认模型",
+            variable=self.var_force_model,
+            bg=self.card_bg,
+            fg="#e2e8f0",
+            selectcolor="#0f172a",
+            activebackground=self.card_bg,
+            activeforeground="#e2e8f0",
+            font=("Microsoft YaHei", 9),
+            cursor="hand2"
+        ).pack(side="left")
 
         # Row 4: Auto-start on boot
         row4 = tk.Frame(config_card, bg=self.card_bg)
@@ -254,6 +286,38 @@ class ToolProxyGUI:
             cursor="hand2"
         )
         self.chk_builtin_websearch.pack(side="left")
+
+        # Row 6: Long-text & long-context resilience toggles
+        row6 = tk.Frame(config_card, bg=self.card_bg)
+        row6.pack(fill="x", pady=(4, 2))
+
+        self.var_auto_continue = tk.BooleanVar(value=bool(getattr(config, "enable_auto_continue", True)))
+        tk.Checkbutton(
+            row6,
+            text="📜 长文本截断自动续写 (length 去重续写)",
+            variable=self.var_auto_continue,
+            bg=self.card_bg,
+            fg="#c084fc",
+            selectcolor="#0f172a",
+            activebackground=self.card_bg,
+            activeforeground="#c084fc",
+            font=("Microsoft YaHei", 9, "bold"),
+            cursor="hand2"
+        ).pack(side="left", padx=(0, 18))
+
+        self.var_context_compression = tk.BooleanVar(value=bool(getattr(config, "enable_context_compression", True)))
+        tk.Checkbutton(
+            row6,
+            text="🗜️ 超长上下文防溢出压缩 + 流式心跳保活",
+            variable=self.var_context_compression,
+            bg=self.card_bg,
+            fg="#60a5fa",
+            selectcolor="#0f172a",
+            activebackground=self.card_bg,
+            activeforeground="#60a5fa",
+            font=("Microsoft YaHei", 9, "bold"),
+            cursor="hand2"
+        ).pack(side="left")
 
 
         # Toolbar Frame for Control Buttons
@@ -346,6 +410,9 @@ class ToolProxyGUI:
         self.entry_default_model.delete(0, tk.END)
         self.entry_default_model.insert(0, config.default_model)
 
+        self.entry_upstream_proxy.delete(0, tk.END)
+        self.entry_upstream_proxy.insert(0, config.upstream_proxy or "")
+
         self.entry_timeout.delete(0, tk.END)
         self.entry_timeout.insert(0, str(config.timeout_seconds))
 
@@ -366,21 +433,34 @@ class ToolProxyGUI:
 
         self.var_auto_repair.set(bool(getattr(config, "enable_auto_repair", True)))
         self.var_builtin_websearch.set(bool(getattr(config, "enable_builtin_websearch", False)))
+        self.var_thinking_mode.set(getattr(config, "thinking_mode", "auto"))
+        self.var_reasoning_effort.set(getattr(config, "default_reasoning_effort", "high"))
+        self.var_force_model.set(bool(getattr(config, "force_default_model", False)))
+        self.var_auto_continue.set(bool(getattr(config, "enable_auto_continue", True)))
+        self.var_context_compression.set(bool(getattr(config, "enable_context_compression", True)))
 
     def _get_inputs_dict(self):
         keys_str = self.entry_proxy_keys.get().strip()
         keys_list = [k.strip() for k in keys_str.split(",") if k.strip()]
+        proxy_val = self.entry_upstream_proxy.get().strip() or None
         return {
             "upstream_base_url": self.entry_upstream_url.get().strip(),
             "upstream_api_key": self.entry_upstream_key.get().strip(),
+            "upstream_proxy": proxy_val,
             "default_model": self.entry_default_model.get().strip(),
+            "force_default_model": bool(self.var_force_model.get()),
             "timeout_seconds": int(self.entry_timeout.get().strip() or 600),
             "proxy_port": int(self.entry_proxy_port.get().strip() or 5002),
             "proxy_host": self.entry_proxy_host.get().strip() or "0.0.0.0",
             "proxy_api_keys": keys_list,
             "context_length": int(self.entry_context_length.get().strip() or 1048576),
             "max_output_tokens": int(self.entry_max_output.get().strip() or 393216),
+            "thinking_mode": self.var_thinking_mode.get().strip() or "auto",
+            "default_reasoning_effort": self.var_reasoning_effort.get().strip() or "high",
             "enable_auto_repair": bool(self.var_auto_repair.get()),
+            "enable_auto_continue": bool(self.var_auto_continue.get()),
+            "enable_context_compression": bool(self.var_context_compression.get()),
+            "enable_sse_keepalive": True,
             "enable_builtin_websearch": bool(self.var_builtin_websearch.get()),
         }
 
@@ -396,18 +476,20 @@ class ToolProxyGUI:
             messagebox.showerror("设置失败", "无法修改 Windows 开机自启注册表，请检查权限。")
 
     def save_config_action(self):
-
         try:
             cfg_dict = self._get_inputs_dict()
             save_config(cfg_dict)
-            print(f"[GUI] 配置已保存至 config.json: {CONFIG_FILE}")
-            messagebox.showinfo("成功", "配置已成功保存！")
+            from http_client import refresh_sync_client
+            refresh_sync_client()
+            print(f"[GUI] 配置已保存至 config.json 并热重载连接池: {CONFIG_FILE}")
+            messagebox.showinfo("成功", "配置已成功保存并立即生效！")
         except Exception as e:
             messagebox.showerror("错误", f"保存配置失败: {e}")
 
     def test_upstream_action(self):
         url = self.entry_upstream_url.get().strip().rstrip("/")
         key = self.entry_upstream_key.get().strip()
+        proxy_url = self.entry_upstream_proxy.get().strip()
 
         print(f"[GUI] 正在测试上游连接: {url} ...")
 
@@ -418,7 +500,10 @@ class ToolProxyGUI:
             target = f"{url}/v1/models" if not url.endswith("/v1") else f"{url}/models"
             start_time = time.time()
             try:
-                with httpx.Client(timeout=10.0, trust_env=False) as client:
+                client_kwargs = {"timeout": 10.0, "trust_env": False}
+                if proxy_url:
+                    client_kwargs["proxy"] = proxy_url
+                with httpx.Client(**client_kwargs) as client:
                     resp = client.get(target, headers=headers)
                     latency = int((time.time() - start_time) * 1000)
                     if resp.is_success:

@@ -39,37 +39,81 @@ object UpstreamHttpClient {
         if (errBody.isEmpty()) return false
         val low = errBody.lowercase()
 
-        for (optParam in listOf("seed", "response_format", "presence_penalty", "frequency_penalty", "stop")) {
-            if (reqPayload.has(optParam) && optParam in low &&
-                listOf("unsupported", "not permitted", "unexpected", "unknown", "invalid", "extra").any { it in low }
-            ) {
-                reqPayload.remove(optParam)
-                return true
+        val optParams = listOf(
+            "reasoning_effort", "reasoning", "enable_thinking", "thinking",
+            "thinking_budget", "chat_template_kwargs", "seed", "response_format",
+            "presence_penalty", "frequency_penalty", "stop",
+        )
+        val hasRejectHint = listOf("unsupported", "not permitted", "unexpected", "unknown", "invalid", "extra", "unrecognized").any { it in low }
+        if (hasRejectHint) {
+            var stripped = false
+            for (optParam in optParams) {
+                if (reqPayload.has(optParam) && optParam in low) {
+                    reqPayload.remove(optParam)
+                    stripped = true
+                }
             }
+            if (stripped) return true
         }
 
-        if (!reqPayload.has("max_tokens")) return false
-        if (!listOf("max_tokens", "max_completion_tokens", "context length", "max_model_len", "completion tokens").any { it in low }) {
-            return false
-        }
-
-        val currObj = reqPayload.opt("max_tokens")
-        val currMax = (currObj as? Number)?.toInt()
-        if (currMax == null) {
-            reqPayload.remove("max_tokens")
-            return true
-        }
+        val ctxHints = listOf(
+            "max_tokens", "max_completion_tokens", "context length", "max_model_len",
+            "completion tokens", "context_length_exceeded", "prompt is too long", "too many tokens", "input tokens",
+        )
+        if (ctxHints.none { it in low }) return false
 
         val ctxRegex = Regex("maximum context length is (\\d+) tokens[\\s\\S]*?(\\d+)\\s+in the messages")
         val mCtx = ctxRegex.find(low)
         if (mCtx != null) {
             val maxLen = mCtx.groupValues[1].toIntOrNull() ?: 0
             val msgToks = mCtx.groupValues[2].toIntOrNull() ?: 0
+            val msgsArr = reqPayload.optJSONArray("messages")
+            if (msgToks >= maxLen - 1024 && msgsArr != null) {
+                val msgList = (0 until msgsArr.length()).mapNotNull { msgsArr.optJSONObject(it) }
+                val reserveOut = minOf(8192, maxOf(1024, maxLen / 5))
+                val targetIn = maxOf(1024, maxLen - reserveOut - 256)
+                val (compacted, changed) = ContextManager.compactMessagesForContext(msgList, targetIn)
+                if (changed) {
+                    val newArr = org.json.JSONArray()
+                    compacted.forEach { newArr.put(it) }
+                    reqPayload.put("messages", newArr)
+                    val newIn = ContextManager.estimateMessagesTokens(compacted)
+                    val curMax = (reqPayload.opt("max_tokens") as? Number)?.toInt() ?: reserveOut
+                    reqPayload.put("max_tokens", maxOf(512, minOf(curMax, maxLen - newIn - 256)))
+                    return true
+                }
+            }
+            val currMax = (reqPayload.opt("max_tokens") as? Number)?.toInt()
             val safeMax = maxOf(512, maxLen - msgToks - 256)
-            if (safeMax < currMax) {
+            if (currMax != null && safeMax < currMax) {
                 reqPayload.put("max_tokens", safeMax)
                 return true
             }
+        }
+
+        val msgsArr = reqPayload.optJSONArray("messages")
+        if (listOf("context_length_exceeded", "prompt is too long", "too many tokens", "input tokens").any { it in low } && msgsArr != null) {
+            val msgList = (0 until msgsArr.length()).mapNotNull { msgsArr.optJSONObject(it) }
+            val currEst = ContextManager.estimateMessagesTokens(msgList)
+            if (currEst > 2048) {
+                val (compacted, changed) = ContextManager.compactMessagesForContext(msgList, maxOf(1024, (currEst * 0.65).toInt()))
+                if (changed) {
+                    val newArr = org.json.JSONArray()
+                    compacted.forEach { newArr.put(it) }
+                    reqPayload.put("messages", newArr)
+                    val curMax = (reqPayload.opt("max_tokens") as? Number)?.toInt()
+                    if (curMax != null && curMax > 16384) reqPayload.put("max_tokens", 16384)
+                    return true
+                }
+            }
+        }
+
+        if (!reqPayload.has("max_tokens")) return false
+        val currObj = reqPayload.opt("max_tokens")
+        val currMax = (currObj as? Number)?.toInt()
+        if (currMax == null) {
+            reqPayload.remove("max_tokens")
+            return true
         }
 
         val capRegex = Regex("(?:at most|must be\\s*(?:<=|less than or equal to)|maximum(?:\\s+value)?(?:\\s+is)?)\\s*(\\d+)")

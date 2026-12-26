@@ -1,5 +1,6 @@
 package com.ds2api.toolproxy.core
 
+import com.ds2api.toolproxy.config.LogBus
 import com.ds2api.toolproxy.model.ChatMessage
 import com.ds2api.toolproxy.model.Tool
 import com.ds2api.toolproxy.model.optStringOrNull
@@ -24,7 +25,17 @@ object MessageConverter {
                             text != null -> parts.add(text)
                             pType == "tool_reference" && !p.optStringOrNull("tool_name").isNullOrEmpty() ->
                                 parts.add("[Tool Reference: ${p.optStringOrNull("tool_name")}]")
-                            pType == "image" || pType == "image_url" -> parts.add("[Image]")
+                            pType in setOf("image", "image_url", "input_image") -> parts.add("[Image]")
+                            pType == "document" -> {
+                                val src = p.optJSONObject("source")
+                                val mt = src?.optStringOrNull("media_type") ?: ""
+                                val data = src?.optStringOrNull("data")
+                                if (data != null && mt.startsWith("text/")) {
+                                    parts.add(data)
+                                } else {
+                                    parts.add("[Document: ${p.optStringOrNull("title") ?: "Document"}]")
+                                }
+                            }
                             else -> parts.add(p.toString())
                         }
                     }
@@ -51,6 +62,12 @@ object MessageConverter {
         tools: List<Tool>? = null,
         toolChoice: Any? = null,
         parallelToolCalls: Boolean? = null,
+        thinkingEnabled: Boolean = false,
+        thinkingEffort: String? = null,
+        thinkingBudget: Int? = null,
+        responseFormat: Any? = null,
+        enableContextCompression: Boolean = false,
+        maxInputTokens: Int? = null,
     ): List<JSONObject> {
         val converted = ArrayList<JSONObject>()
 
@@ -75,7 +92,7 @@ object MessageConverter {
                 for (tc in msg.toolCalls) {
                     val fnName = tc.function.name
                     val rawArgs = tc.function.arguments.trim()
-                    val argsObj: JSONObject? = if (rawArgs.isEmpty()) {
+                    val argsObj: JSONObject = if (rawArgs.isEmpty()) {
                         JSONObject()
                     } else {
                         try {
@@ -85,13 +102,11 @@ object MessageConverter {
                         }
                     }
                     val paramStrs = ArrayList<String>()
-                    if (argsObj != null) {
-                        val keys = argsObj.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            val v = argsObj.get(k)
-                            paramStrs.add("<parameter name=\"$k\">${PromptInjector.serializeParamValue(v)}</parameter>")
-                        }
+                    val keys = argsObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = argsObj.get(k)
+                        paramStrs.add("<parameter name=\"$k\">${PromptInjector.serializeParamValue(v)}</parameter>")
                     }
                     val body = paramStrs.joinToString("\n")
                     if (body.isNotEmpty()) {
@@ -148,22 +163,51 @@ object MessageConverter {
         }
         finalMsgs.addAll(nonSystem)
 
+        val extraSections = ArrayList<String>()
+        val sysContent = if (finalMsgs.isNotEmpty() && finalMsgs[0].optString("role") == "system") {
+            finalMsgs[0].optString("content", "")
+        } else ""
+
         if (!tools.isNullOrEmpty()) {
-            val sysContent = if (finalMsgs.isNotEmpty() && finalMsgs[0].optString("role") == "system") {
-                finalMsgs[0].optString("content", "")
-            } else ""
             val hasInjectedTools = "<tools>" in sysContent && "</tools>" in sysContent
             if (!hasInjectedTools) {
-                val toolPrompt = PromptInjector.formatToolsAsXmlPrompt(
-                    tools = tools,
-                    toolChoice = toolChoice,
-                    parallelToolCalls = parallelToolCalls,
+                extraSections.add(
+                    PromptInjector.formatToolsAsXmlPrompt(
+                        tools = tools,
+                        toolChoice = toolChoice,
+                        parallelToolCalls = parallelToolCalls,
+                    ),
                 )
-                if (finalMsgs.isNotEmpty() && finalMsgs[0].optString("role") == "system") {
-                    finalMsgs[0].put("content", "$sysContent\n\n$toolPrompt".trim())
-                } else {
-                    finalMsgs.add(0, JSONObject().put("role", "system").put("content", toolPrompt))
-                }
+            }
+        }
+
+        if (thinkingEnabled && !thinkingEffort.isNullOrEmpty() && "[Enhanced Reasoning Mode:" !in sysContent) {
+            extraSections.add(
+                PromptInjector.buildThinkingPrompt(
+                    effort = thinkingEffort,
+                    hasTools = !tools.isNullOrEmpty(),
+                    budgetTokens = thinkingBudget,
+                ),
+            )
+        }
+
+        val rfPrompt = PromptInjector.buildResponseFormatPrompt(responseFormat)
+        if (rfPrompt.isNotEmpty()) extraSections.add(rfPrompt)
+
+        if (extraSections.isNotEmpty()) {
+            val addon = extraSections.joinToString("\n\n")
+            if (finalMsgs.isNotEmpty() && finalMsgs[0].optString("role") == "system") {
+                finalMsgs[0].put("content", "$sysContent\n\n$addon".trim())
+            } else {
+                finalMsgs.add(0, JSONObject().put("role", "system").put("content", addon))
+            }
+        }
+
+        if (enableContextCompression && maxInputTokens != null && maxInputTokens > 0) {
+            val (compacted, changed) = ContextManager.compactMessagesForContext(finalMsgs, maxInputTokens)
+            if (changed) {
+                LogBus.log("[ContextManager] Proactively compacted long conversation to <= $maxInputTokens tokens.")
+                return compacted
             }
         }
 

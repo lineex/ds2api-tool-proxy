@@ -11,7 +11,6 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.takeWhile
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -27,6 +26,8 @@ data class ExtractedChunk(
 typealias UpstreamStreamer = (url: String, payload: JSONObject, headers: Map<String, String>, fallbackUrl: String?) -> Flow<String>
 typealias ChunkExtractor = (rawData: String) -> ExtractedChunk
 typealias MaxTokensCalculator = (messages: List<JSONObject>, requestedMaxTokens: Int?) -> Int
+
+private class StopStreamSignal : RuntimeException()
 
 object AgentLoop {
 
@@ -56,6 +57,31 @@ object AgentLoop {
         return "<tool_calls>\n${invokes.joinToString("\n")}\n</tool_calls>"
     }
 
+    private fun buildContinuationMessages(
+        baseMessages: List<JSONObject>,
+        accumulatedText: String,
+    ): List<JSONObject> {
+        val msgs = baseMessages.map { JSONObject(it.toString()) }.toMutableList()
+        val snapshot = if (accumulatedText.length > 24000) {
+            accumulatedText.take(6000) + "\n\n...[earlier part already generated]...\n\n" + accumulatedText.takeLast(18000)
+        } else {
+            accumulatedText
+        }
+        val tailAnchor = accumulatedText.takeLast(160).replace("\n", "\\n")
+        msgs.add(JSONObject().put("role", "assistant").put("content", snapshot))
+        msgs.add(
+            JSONObject().put("role", "user").put(
+                "content",
+                "[System Auto-Continue]\n" +
+                    "Your previous response was cut off by an output length limit. " +
+                    "The exact end of what was already emitted is: \"$tailAnchor\"\n" +
+                    "Continue seamlessly from the VERY NEXT character. " +
+                    "DO NOT repeat any previously written sentences, headings, or code; DO NOT add greetings like 'Sure' or 'Continuing'.",
+            ),
+        )
+        return msgs
+    }
+
     fun iterAgentEvents(
         upstreamUrl: String,
         fallbackUrl: String?,
@@ -70,36 +96,53 @@ object AgentLoop {
         requestedMaxTokens: Int? = null,
         builtinWebsearchActive: Boolean = false,
     ): Flow<AgentEvent> = flow {
+        val cfg = ConfigManager.config
         val effectiveTools = when {
             !tools.isNullOrEmpty() -> tools
             builtinWebsearchActive -> WebSearchExecutor.BUILTIN_WEBSEARCH_TOOLS
             else -> emptyList()
         }
         val effectiveHasTools = effectiveTools.isNotEmpty()
-        val enableRepair = ConfigManager.config.enableAutoRepair && effectiveHasTools
+        val maxRepairAttempts = if (cfg.enableAutoRepair && effectiveHasTools) cfg.maxRepairAttempts.coerceIn(0, 5) else 0
+        var maxContinueRounds = if (cfg.enableAutoContinue) cfg.maxContinueRounds.coerceIn(0, 10) else 0
+        if (requestedMaxTokens != null && requestedMaxTokens in 1..511) {
+            maxContinueRounds = 0
+        }
 
         val initialArr = payload.optJSONArray("messages") ?: JSONArray()
         var currMessages: List<JSONObject> = (0 until initialArr.length()).mapNotNull { initialArr.optJSONObject(it) }
+        var baseMessagesForContinue: List<JSONObject> = currMessages
         val maxSearchRounds = if (builtinWebsearchActive) 3 else 0
         var searchRound = 0
-        var repairUsed = false
+        var repairAttempts = 0
+        var continueRound = 0
+        val accumulatedEmitted = StringBuilder()
         var chunkId = "chatcmpl-${System.currentTimeMillis() / 1000}"
         var latestUsage: JSONObject? = null
 
         while (true) {
             val isFinalSearchSynthesis = builtinWebsearchActive && searchRound >= maxSearchRounds
+            val isContinuationTurn = continueRound > 0
+            val roundHasTools = effectiveHasTools && !isContinuationTurn
+
+            if (cfg.enableContextCompression) {
+                val softCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
+                val (compacted, changed) = ContextManager.compactMessagesForContext(currMessages, softCap)
+                if (changed) currMessages = compacted
+            }
+
             val roundPayload = payload.shallowCopy()
             val msgsJsonArr = JSONArray()
             currMessages.forEach { msgsJsonArr.put(it) }
             roundPayload.put("messages", msgsJsonArr)
             roundPayload.put("max_tokens", computeMaxTokensFn(currMessages, requestedMaxTokens))
 
-            val forceToolCall = effectiveHasTools && !isFinalSearchSynthesis && ToolValidator.isToolChoiceForcingTool(toolChoice)
-            val holdText = forceToolCall && !repairUsed && enableRepair
+            val forceToolCall = roundHasTools && !isFinalSearchSynthesis && ToolValidator.isToolChoiceForcingTool(toolChoice)
+            val holdText = forceToolCall && repairAttempts < maxRepairAttempts
 
             val parser = UnifiedStreamParser(
-                hasTools = effectiveHasTools,
-                tools = effectiveTools,
+                hasTools = roundHasTools,
+                tools = if (roundHasTools) effectiveTools else emptyList(),
                 toolChoice = toolChoice,
             )
 
@@ -109,44 +152,64 @@ object AgentLoop {
             var turnFinish = "stop"
             var streamErr: Throwable? = null
 
-            try {
-                streamFn(upstreamUrl, roundPayload, headers, fallbackUrl)
-                    .takeWhile { line ->
-                        val lineStr = line.trim()
-                        if (lineStr.startsWith("data:")) {
-                            val rawData = lineStr.substring(5).trim()
-                            if (rawData == "[DONE]") return@takeWhile false
-                            if (rawData.isNotEmpty()) {
-                                val chunk = try {
-                                    extractChunkFn(rawData)
-                                } catch (_: Exception) {
-                                    null
-                                }
-                                if (chunk != null) {
-                                    if (!chunk.chunkId.isNullOrEmpty()) chunkId = chunk.chunkId
-                                    if (chunk.usage != null) latestUsage = chunk.usage
-                                    if (chunk.deltaContent.isNotEmpty()) rawContentParts.add(chunk.deltaContent)
+            val contLeadBuf = StringBuilder()
+            var contFlushed = !isContinuationTurn
 
-                                    for (evt in parser.feed(
-                                        deltaContent = chunk.deltaContent,
-                                        deltaReasoning = chunk.deltaReasoning,
-                                        deltaToolCalls = chunk.deltaToolCalls,
-                                        finishReason = chunk.finishReason,
-                                        usage = chunk.usage,
-                                    )) {
-                                        when (evt) {
-                                            is AgentEvent.Reasoning -> emit(evt)
-                                            is AgentEvent.Text -> if (holdText) heldTexts.add(evt.text) else emit(evt)
-                                            else -> {}
-                                        }
+            suspend fun emitTextWithDedup(txt: String) {
+                if (contFlushed) {
+                    accumulatedEmitted.append(txt)
+                    emit(AgentEvent.Text(txt))
+                    return
+                }
+                contLeadBuf.append(txt)
+                if (contLeadBuf.length >= 240) {
+                    val deduped = ContextManager.dedupContinuationPrefix(accumulatedEmitted.toString(), contLeadBuf.toString())
+                    contLeadBuf.clear()
+                    contFlushed = true
+                    if (deduped.isNotEmpty()) {
+                        accumulatedEmitted.append(deduped)
+                        emit(AgentEvent.Text(deduped))
+                    }
+                }
+            }
+
+            try {
+                streamFn(upstreamUrl, roundPayload, headers, fallbackUrl).collect { line ->
+                    val lineStr = line.trim()
+                    if (lineStr.startsWith("data:")) {
+                        val rawData = lineStr.substring(5).trim()
+                        if (rawData == "[DONE]") throw StopStreamSignal()
+                        if (rawData.isNotEmpty()) {
+                            val chunk = try {
+                                extractChunkFn(rawData)
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (chunk != null) {
+                                if (!chunk.chunkId.isNullOrEmpty()) chunkId = chunk.chunkId
+                                if (chunk.usage != null) latestUsage = chunk.usage
+                                if (chunk.deltaContent.isNotEmpty()) rawContentParts.add(chunk.deltaContent)
+
+                                for (evt in parser.feed(
+                                    deltaContent = chunk.deltaContent,
+                                    deltaReasoning = chunk.deltaReasoning,
+                                    deltaToolCalls = chunk.deltaToolCalls,
+                                    finishReason = chunk.finishReason,
+                                    usage = chunk.usage,
+                                )) {
+                                    when (evt) {
+                                        is AgentEvent.Reasoning -> emit(evt)
+                                        is AgentEvent.Text -> if (holdText) heldTexts.add(evt.text) else emitTextWithDedup(evt.text)
+                                        else -> {}
                                     }
-                                    if (parser.shouldStopUpstream) return@takeWhile false
                                 }
+                                if (parser.shouldStopUpstream) throw StopStreamSignal()
                             }
                         }
-                        true
                     }
-                    .collect { }
+                }
+            } catch (_: StopStreamSignal) {
+                // Clean early stop on [DONE] or post-tool hallucination cutoff
             } catch (e: Throwable) {
                 streamErr = e
                 LogBus.log("[AgentLoop Stream Error] ${e.message}")
@@ -155,36 +218,65 @@ object AgentLoop {
             for (evt in parser.finalize()) {
                 when (evt) {
                     is AgentEvent.Reasoning -> emit(evt)
-                    is AgentEvent.Text -> if (holdText) heldTexts.add(evt.text) else emit(evt)
+                    is AgentEvent.Text -> if (holdText) heldTexts.add(evt.text) else emitTextWithDedup(evt.text)
                     is AgentEvent.ToolCalls -> parsedTcs.addAll(evt.calls)
                     is AgentEvent.Finish -> turnFinish = evt.reason
                     else -> {}
                 }
             }
 
+            if (!contFlushed && contLeadBuf.isNotEmpty()) {
+                val deduped = ContextManager.dedupContinuationPrefix(accumulatedEmitted.toString(), contLeadBuf.toString())
+                contLeadBuf.clear()
+                contFlushed = true
+                if (deduped.isNotEmpty()) {
+                    accumulatedEmitted.append(deduped)
+                    emit(AgentEvent.Text(deduped))
+                }
+            }
+
             if (parser.usage != null) latestUsage = parser.usage
             emit(AgentEvent.Meta(chunkId, latestUsage))
 
-            // 1. Schema Validation + 1-shot Self-Correction Retry
-            if (enableRepair && effectiveHasTools && !isFinalSearchSynthesis && !repairUsed) {
-                val shouldValidate = parsedTcs.isNotEmpty() || forceToolCall
+            val rawAssistant = rawContentParts.joinToString("")
+
+            // 1. Schema Validation + Multi-Attempt Self-Correction Retry
+            if (maxRepairAttempts > 0 && roundHasTools && !isFinalSearchSynthesis && repairAttempts < maxRepairAttempts) {
+                val malformedAttempt = parsedTcs.isEmpty() && ToolValidator.looksLikeMalformedToolAttempt(rawAssistant)
+                val shouldValidate = parsedTcs.isNotEmpty() || forceToolCall || malformedAttempt
                 if (shouldValidate) {
-                    val vRes = ToolValidator.validateToolCalls(parsedTcs, effectiveTools, toolChoice)
+                    val vRes = if (malformedAttempt) {
+                        ToolValidator.ValidationResult(
+                            false,
+                            "Your previous output contained malformed or incomplete tool-call XML/JSON tags that could not be parsed.",
+                        )
+                    } else {
+                        ToolValidator.validateToolCalls(parsedTcs, effectiveTools, toolChoice)
+                    }
                     if (!vRes.isValid) {
-                        repairUsed = true
-                        LogBus.log("[AutoRepair] Schema validation failed (${vRes.errorSummary}); running self-correction turn...")
-                        val rawAssistant = rawContentParts.joinToString("")
-                        currMessages = ToolValidator.buildRepairMessages(currMessages, rawAssistant, vRes.errorSummary)
+                        repairAttempts++
+                        LogBus.log("[AutoRepair $repairAttempts/$maxRepairAttempts] Schema validation failed (${vRes.errorSummary}); running self-correction turn...")
+                        val failedNames = parsedTcs.map { it.function.name }.filter { it.isNotEmpty() }
+                        currMessages = ToolValidator.buildRepairMessages(
+                            baseMessages = currMessages,
+                            rawAssistantOutput = rawAssistant,
+                            errorSummary = vRes.errorSummary,
+                            tools = effectiveTools,
+                            failedToolNames = failedNames,
+                        )
                         continue
                     }
                 }
             }
 
             if (heldTexts.isNotEmpty() && parsedTcs.isEmpty()) {
-                for (ht in heldTexts) emit(AgentEvent.Text(ht))
+                for (ht in heldTexts) {
+                    accumulatedEmitted.append(ht)
+                    emit(AgentEvent.Text(ht))
+                }
             }
 
-            // 2. Built-in WebSearch Execution Loop (only when client sent NO tools & builtin search active)
+            // 2. Built-in WebSearch Execution Loop
             if (builtinWebsearchActive && parsedTcs.isNotEmpty() && searchRound < maxSearchRounds) {
                 searchRound++
                 val summary = parsedTcs.joinToString(", ") { "${it.function.name}(${it.function.arguments})" }
@@ -208,11 +300,26 @@ object AgentLoop {
                 }
                 nextMessages.add(JSONObject().put("role", "user").put("content", respBlocks.joinToString("\n")))
                 currMessages = nextMessages
+                baseMessagesForContinue = nextMessages
+                accumulatedEmitted.clear()
                 continue
             }
 
-            // 3. Emit final tool_calls or finish
-            if (streamErr != null && parsedTcs.isEmpty() && rawContentParts.isEmpty()) {
+            // 3. Seamless Long-Text Auto-Continue on finish_reason == "length"
+            if (turnFinish == "length" &&
+                parsedTcs.isEmpty() &&
+                !forceToolCall &&
+                accumulatedEmitted.toString().isNotBlank() &&
+                continueRound < maxContinueRounds
+            ) {
+                continueRound++
+                LogBus.log("[AutoContinue Round $continueRound/$maxContinueRounds] Output truncated (${accumulatedEmitted.length} chars); requesting seamless continuation...")
+                currMessages = buildContinuationMessages(baseMessagesForContinue, accumulatedEmitted.toString())
+                continue
+            }
+
+            // 4. Emit final tool_calls or finish
+            if (streamErr != null && parsedTcs.isEmpty() && rawContentParts.isEmpty() && accumulatedEmitted.isEmpty()) {
                 emit(AgentEvent.Error(streamErr))
                 return@flow
             }

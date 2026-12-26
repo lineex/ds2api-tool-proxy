@@ -909,5 +909,321 @@ class TestUpgradedToolCallingAndBuiltinSearch(unittest.TestCase):
             web_search_executor.execute_websearch = orig_exec_search
 
 
+class TestV2ThinkingLongContextAndModernAgents(unittest.TestCase):
+    def test_unclosed_think_before_tool_calls_and_thought_tags(self):
+        tools = make_search_tools()
+        # 1. Model forgets </think> before <tool_calls> -> parser must close thinking and parse tool_calls!
+        p = UnifiedStreamParser(has_tools=True, tools=tools)
+        chunks = [
+            "<think>I need to search for DeepSeek V4 specs without closing think tag...",
+            '<tool_calls><invoke name="websearch"><parameter name="query">DeepSeek V4</parameter></invoke></tool_calls>',
+        ]
+        evts = []
+        for ch in chunks:
+            evts.extend(p.feed(ch))
+        evts.extend(p.finalize())
+
+        reasoning = "".join(v for k, v in evts if k == "reasoning")
+        tcs = [v for k, v in evts if k == "tool_calls"][0]
+        self.assertIn("DeepSeek V4 specs", reasoning)
+        self.assertNotIn("<tool_calls>", reasoning)
+        self.assertEqual(len(tcs), 1)
+        self.assertEqual(tcs[0].function.name, "websearch")
+        self.assertEqual(json.loads(tcs[0].function.arguments)["query"], "DeepSeek V4")
+
+        # 2. <thought> and <|thought|> tag extraction
+        p2 = UnifiedStreamParser(has_tools=False)
+        ev2 = p2.feed("<thought>step 1</thought>Final Answer") + p2.finalize()
+        self.assertEqual("".join(v for k, v in ev2 if k == "reasoning"), "step 1")
+        self.assertEqual("".join(v for k, v in ev2 if k == "text"), "Final Answer")
+
+    def test_thinking_effort_resolution_and_prompt_injection(self):
+        from prompt_injector import resolve_thinking_config
+
+        # Explicit OpenAI reasoning_effort="max"
+        en, eff, bud = resolve_thinking_config(model="gpt-4o", reasoning_effort="xhigh", config_thinking_mode="auto")
+        self.assertTrue(en)
+        self.assertEqual(eff, "max")
+
+        # Explicit Anthropic adaptive thinking + output_config.effort
+        en2, eff2, bud2 = resolve_thinking_config(
+            model="claude-sonnet-4-6",
+            thinking={"type": "adaptive"},
+            output_config={"effort": "high"},
+        )
+        self.assertTrue(en2)
+        self.assertEqual(eff2, "high")
+
+        # Explicit disable overrides global always
+        en3, eff3, _ = resolve_thinking_config(
+            model="deepseek-reasoner",
+            thinking={"type": "disabled"},
+            config_thinking_mode="always",
+        )
+        self.assertFalse(en3)
+        self.assertIsNone(eff3)
+
+        # Prompt injection includes [Enhanced Reasoning Mode]
+        converted = convert_messages(
+            [ChatMessage(role="user", content="Solve this hard math problem")],
+            tools=make_search_tools(),
+            thinking_enabled=True,
+            thinking_effort="max",
+        )
+        self.assertIn("[Enhanced Reasoning Mode: effort=max]", converted[0]["content"])
+        self.assertIn("<tools>", converted[0]["content"])
+
+    def test_deep_schema_type_validation_and_malformed_xml_repair(self):
+        from models import FunctionCall, ToolCall
+        from tool_validator import validate_tool_calls, looks_like_malformed_tool_attempt
+
+        tools = [
+            Tool(
+                type="function",
+                function=ToolFunction(
+                    name="run_query",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "tags": {"type": "array", "minItems": 1},
+                        },
+                        "required": ["limit"],
+                    },
+                ),
+            )
+        ]
+
+        # Boolean passed where integer expected (Python bool is subclass of int!)
+        ok_b, err_b = validate_tool_calls(
+            [ToolCall(id="c1", function=FunctionCall(name="run_query", arguments='{"limit": true}'))],
+            tools,
+        )
+        self.assertFalse(ok_b)
+        self.assertIn("integer", err_b)
+
+        # Out-of-bounds minimum
+        ok_m, err_m = validate_tool_calls(
+            [ToolCall(id="c2", function=FunctionCall(name="run_query", arguments='{"limit": 0}'))],
+            tools,
+        )
+        self.assertFalse(ok_m)
+        self.assertIn(">=", err_m)
+
+        # Empty array violating minItems
+        ok_a, err_a = validate_tool_calls(
+            [ToolCall(id="c3", function=FunctionCall(name="run_query", arguments='{"limit": 10, "tags": []}'))],
+            tools,
+        )
+        self.assertFalse(ok_a)
+        self.assertIn("item", err_a)
+
+        # Malformed XML detection
+        self.assertTrue(looks_like_malformed_tool_attempt("<tool_calls><invoke broken_xml"))
+        self.assertFalse(looks_like_malformed_tool_attempt("Just normal plain text answer."))
+
+    def test_long_context_compaction_and_reactive_400_recovery(self):
+        from context_manager import compact_messages_for_context, estimate_tokens, estimate_messages_tokens
+
+        # CJK + ASCII estimation
+        self.assertGreater(estimate_tokens("你好世界" * 100), estimate_tokens("abcd" * 100))
+
+        # Proactive compaction preserves system prompt & recent turns while shrinking old verbose tool outputs
+        huge_output = "LINE_HEADER\n" + ("x = 1234567890\n" * 3000) + "LINE_FOOTER"
+        msgs = [
+            {"role": "system", "content": "You are a helpful coding agent with <tools>...</tools>"},
+            {"role": "user", "content": "Original goal: refactor module A"},
+            {"role": "assistant", "content": '<tool_calls><invoke name="read_file"><parameter name="path">a.py</parameter></invoke></tool_calls>'},
+            {"role": "user", "content": f'<tool_response name="read_file">\n{huge_output}\n</tool_response>'},
+            {"role": "assistant", "content": "I read a.py."},
+            {"role": "user", "content": "Now fix line 10."},
+        ]
+        compacted, changed = compact_messages_for_context(msgs, max_input_tokens=2000, preserve_recent=2)
+        self.assertTrue(changed)
+        self.assertEqual(compacted[0]["content"], msgs[0]["content"])
+        self.assertIn("Now fix line 10.", compacted[-1]["content"])
+        self.assertLess(estimate_messages_tokens(compacted), estimate_messages_tokens(msgs))
+
+        # Reactive HTTP 400 recovery strips unsupported reasoning_effort AND compacts oversized prompt
+        req_payload = {
+            "model": "dsv4",
+            "reasoning_effort": "high",
+            "max_tokens": 8192,
+            "messages": msgs,
+        }
+        self.assertTrue(adjust_payload_for_token_limit_error(req_payload, "Extra inputs are not permitted: 'reasoning_effort'"))
+        self.assertNotIn("reasoning_effort", req_payload)
+
+        # Prompt itself exceeds upstream real context window (e.g. 8192 max_model_len)
+        self.assertTrue(
+            adjust_payload_for_token_limit_error(
+                req_payload,
+                "This model's maximum context length is 8192 tokens. However, you requested 22000 tokens (14000 in the messages, 8000 in the completion).",
+            )
+        )
+        self.assertLess(estimate_messages_tokens(req_payload["messages"]), 8000)
+
+    def test_long_text_auto_continue_and_overlap_dedup(self):
+        from fastapi.testclient import TestClient
+        from config import config
+        import main
+        import proxy
+
+        client = TestClient(main.app)
+        orig_cont = config.enable_auto_continue
+        orig_rounds = config.max_continue_rounds
+        orig_fn = proxy.stream_upstream_lines
+
+        try:
+            config.enable_auto_continue = True
+            config.max_continue_rounds = 2
+            turns = []
+
+            async def fake_long_stream(url, payload, headers, fallback_url=None):
+                turns.append(payload)
+                if len(turns) == 1:
+                    yield "data: " + json.dumps({
+                        "choices": [{"index": 0, "delta": {"content": "第一章：架构设计非常完整，核心流程结束于关键节点"}, "finish_reason": "length"}]
+                    })
+                else:
+                    # Simulate model repeating the last phrase on continuation
+                    yield "data: " + json.dumps({
+                        "choices": [{"index": 0, "delta": {"content": "继续：核心流程结束于关键节点，随后进入第二章总结。"}, "finish_reason": "stop"}]
+                    })
+                yield "data: [DONE]"
+
+            proxy.stream_upstream_lines = fake_long_stream
+
+            r = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "deepseek-v4-flash",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": "写一篇长文档"}],
+                },
+            )
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(turns), 2)
+            text = r.json()["choices"][0]["message"]["content"]
+            self.assertEqual(text, "第一章：架构设计非常完整，核心流程结束于关键节点，随后进入第二章总结。")
+            self.assertEqual(r.json()["choices"][0]["finish_reason"], "stop")
+        finally:
+            config.enable_auto_continue = orig_cont
+            config.max_continue_rounds = orig_rounds
+            proxy.stream_upstream_lines = orig_fn
+
+    def test_modern_agent_endpoints_chunked_args_responses_summary_and_stats(self):
+        from fastapi.testclient import TestClient
+        from anthropic_handler import convert_anthropic_tools_to_openai
+        import main
+        import proxy
+        import responses_handler
+
+        # 1. Anthropic built-in text_editor & web_fetch schemas
+        ant_tools = convert_anthropic_tools_to_openai([
+            {"type": "text_editor_20250124", "name": "str_replace_editor"},
+            {"type": "web_fetch_20250910", "name": "web_fetch"},
+        ])
+        self.assertEqual(ant_tools[0].function.name, "str_replace_editor")
+        self.assertIn("command", ant_tools[0].function.parameters["properties"])
+        self.assertEqual(ant_tools[1].function.name, "web_fetch")
+        self.assertIn("url", ant_tools[1].function.parameters["properties"])
+
+        # 2. Chunked large tool-argument streaming (>4KB) + Responses reasoning summary + input_items + input_tokens + /api/stats
+        client = TestClient(main.app)
+        orig_proxy_fn = proxy.stream_upstream_lines
+        orig_resp_fn = responses_handler.stream_upstream_lines
+        try:
+            huge_code = "print('hello')\n" * 600  # ~9KB
+            async def fake_stream(url, payload, headers, fallback_url=None):
+                xml = f'<think>Planning file write</think><tool_calls><invoke name="write_file"><parameter name="path">big.py</parameter><parameter name="content">{huge_code}</parameter></invoke></tool_calls>'
+                yield "data: " + json.dumps({"choices": [{"index": 0, "delta": {"content": xml}, "finish_reason": "stop"}]})
+                yield "data: [DONE]"
+
+            proxy.stream_upstream_lines = fake_stream
+            responses_handler.stream_upstream_lines = fake_stream
+
+            # OpenAI streaming must emit multiple chunked argument frames for 9KB arg
+            r_oai = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "deepseek-v4-flash",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "write big.py"}],
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+                        },
+                    }],
+                },
+            )
+            self.assertEqual(r_oai.status_code, 200)
+            tc_chunks = []
+            for line in r_oai.text.splitlines():
+                if line.startswith("data: ") and "[DONE]" not in line:
+                    obj = json.loads(line[6:])
+                    delta = obj["choices"][0]["delta"] if obj.get("choices") else {}
+                    if delta.get("tool_calls"):
+                        tc_chunks.append(delta["tool_calls"][0]["function"]["arguments"])
+            self.assertGreaterEqual(len(tc_chunks), 2)
+            assembled = json.loads("".join(tc_chunks))
+            self.assertEqual(assembled["path"], "big.py")
+            self.assertGreater(len(assembled["content"]), 8000)
+
+            # Responses streaming must emit reasoning_summary_text + store input_items
+            r_resp = client.post(
+                "/v1/responses",
+                json={
+                    "model": "gpt-5",
+                    "stream": True,
+                    "reasoning": {"effort": "high", "summary": "auto"},
+                    "input": "write big.py",
+                    "tools": [
+                        {"type": "custom", "name": "apply_patch"},
+                        {
+                            "type": "function",
+                            "name": "write_file",
+                            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]},
+                        },
+                    ],
+                },
+            )
+            self.assertEqual(r_resp.status_code, 200)
+            self.assertIn("response.reasoning_summary_text.delta", r_resp.text)
+            self.assertIn("response.reasoning_summary_text.done", r_resp.text)
+
+            # Extract response id and check /v1/responses/{id}/input_items
+            resp_id = None
+            for line in r_resp.text.splitlines():
+                if line.startswith("data: "):
+                    ev = json.loads(line[6:])
+                    if ev.get("type") == "response.completed":
+                        resp_id = ev["response"]["id"]
+            self.assertIsNotNone(resp_id)
+            r_items = client.get(f"/v1/responses/{resp_id}/input_items")
+            self.assertEqual(r_items.status_code, 200)
+            self.assertEqual(len(r_items.json()["data"]), 1)
+
+            # /v1/responses/input_tokens
+            r_tok = client.post("/v1/responses/input_tokens", json={"input": "Hello DeepSeek"})
+            self.assertEqual(r_tok.status_code, 200)
+            self.assertGreaterEqual(r_tok.json()["input_tokens"], 1)
+
+            # /api/stats & /api/logs
+            r_stats = client.get("/api/stats")
+            self.assertEqual(r_stats.status_code, 200)
+            self.assertEqual(r_stats.json()["version"], "2.0.0")
+            self.assertGreaterEqual(r_stats.json()["counters"]["total_requests"], 1)
+
+            r_logs = client.get("/api/logs")
+            self.assertEqual(r_logs.status_code, 200)
+            self.assertIsInstance(r_logs.json()["logs"], list)
+        finally:
+            proxy.stream_upstream_lines = orig_proxy_fn
+            responses_handler.stream_upstream_lines = orig_resp_fn
+
+
 if __name__ == "__main__":
     unittest.main()

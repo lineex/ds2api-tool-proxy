@@ -1,5 +1,5 @@
 from typing import List, Dict, Any, Optional, Union
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class FunctionCall(BaseModel):
@@ -23,6 +23,7 @@ class ToolFunction(BaseModel):
     name: str
     description: Optional[str] = ""
     parameters: Optional[Dict[str, Any]] = None
+    strict: Optional[bool] = None
 
     class Config:
         extra = "allow"
@@ -34,6 +35,7 @@ class Tool(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = ""
     parameters: Optional[Dict[str, Any]] = None
+    strict: Optional[bool] = None
 
     class Config:
         extra = "allow"
@@ -45,6 +47,7 @@ class Tool(BaseModel):
             name=self.name or self.type or "unknown_tool",
             description=self.description or "",
             parameters=self.parameters or {"type": "object", "properties": {}},
+            strict=self.strict,
         )
 
 
@@ -52,6 +55,7 @@ class ChatMessage(BaseModel):
     role: str
     content: Optional[Union[str, List[Any]]] = ""
     name: Optional[str] = None
+    reasoning_content: Optional[str] = None
     tool_calls: Optional[List[ToolCall]] = None
     tool_call_id: Optional[str] = None
 
@@ -77,6 +81,15 @@ class ChatCompletionRequest(BaseModel):
     response_format: Optional[Dict[str, Any]] = None
     seed: Optional[int] = None
     user: Optional[str] = None
+    # Modern reasoning / thinking fields (OpenAI o-series / GPT-5 / Claude 4.x / DeepSeek / Qwen)
+    reasoning_effort: Optional[str] = None
+    reasoning: Optional[Dict[str, Any]] = None
+    enable_thinking: Optional[bool] = None
+    thinking: Optional[Dict[str, Any]] = None
+    thinking_budget: Optional[int] = None
+    chat_template_kwargs: Optional[Dict[str, Any]] = None
+    verbosity: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
 
     class Config:
         extra = "allow"

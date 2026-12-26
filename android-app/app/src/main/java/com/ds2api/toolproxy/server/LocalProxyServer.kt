@@ -191,6 +191,12 @@ class LocalProxyServer(
 
                     // ==================== OpenAI Responses API ====================
                     for (p in listOf("/v1/responses", "/responses")) {
+                        post("$p/input_tokens") {
+                            handleGuarded(call) { _ ->
+                                val body = JSONObject(call.receiveText())
+                                call.respondJson(ResponsesHandler.handleInputTokens(body))
+                            }
+                        }
                         post(p) {
                             handleGuarded(call) { authHdr ->
                                 val body = JSONObject(call.receiveText())

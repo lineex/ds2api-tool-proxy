@@ -1,4 +1,3 @@
-import os
 import sys
 import time
 import httpx
@@ -10,10 +9,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from typing import Optional, Dict, Any
 
 from config import config, save_config
-from models import ChatCompletionRequest
+from models import ChatCompletionRequest, ChatMessage, Tool, ToolFunction
 from proxy import handle_chat_completion
 from anthropic_handler import handle_anthropic_messages, handle_anthropic_count_tokens
-from responses_handler import handle_responses_create, get_stored_response
+from responses_handler import (
+    handle_responses_create,
+    handle_responses_input_tokens,
+    get_stored_response,
+    get_stored_input_items,
+    RESPONSE_STORE,
+    RESPONSE_HISTORY,
+    RESPONSE_INPUT_ITEMS,
+)
+from autostart import is_auto_start_enabled, set_auto_start
+from metrics import metrics, log_buffer, proxy_log
 
 if getattr(sys, 'frozen', False):
     BASE_DIR = Path(sys.executable).parent
@@ -24,7 +33,7 @@ if getattr(sys, 'frozen', False):
 else:
     STATIC_DIR = Path(__file__).parent / "static"
 
-app = FastAPI(title="DeepSeek Tool Calling & Multi-Protocol Proxy", version="1.2.0")
+app = FastAPI(title="DeepSeek Tool Calling & Multi-Protocol Proxy", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,13 +43,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    print(f"[Global Error] {request.method} {request.url.path}: {exc}")
+    proxy_log(f"[Global Error] {request.method} {request.url.path}: {exc}")
     return JSONResponse(
         status_code=500,
-        content={"error": {"message": str(exc), "type": "internal_error", "code": 500}}
+        content={"error": {"message": str(exc), "type": "internal_error", "code": 500}},
     )
+
 
 def verify_api_key(
     authorization: Optional[str] = Header(None),
@@ -60,9 +71,8 @@ def verify_api_key(
     if not token or token not in config.proxy_api_keys:
         raise HTTPException(status_code=401, detail="Invalid or Missing API Key")
 
-from autostart import is_auto_start_enabled, set_auto_start
 
-# ==================== Web Admin & Config API Protocol ====================
+# ==================== Web Admin, Config, Observability & Diagnostics ====================
 
 @app.get("/admin", response_class=HTMLResponse)
 @app.get("/settings", response_class=HTMLResponse)
@@ -72,11 +82,13 @@ def get_admin_page():
         return FileResponse(admin_html)
     return HTMLResponse("<h2>Admin panel static file not found</h2>", status_code=440)
 
+
 @app.get("/api/config")
 def get_config():
     data = config.model_dump()
     data["auto_start"] = is_auto_start_enabled()
     return data
+
 
 @app.post("/api/config")
 async def update_config(req: Request):
@@ -86,13 +98,42 @@ async def update_config(req: Request):
     updated = save_config(data)
     from http_client import refresh_sync_client
     refresh_sync_client()
+    proxy_log(
+        f"[Config] 热更新配置生效 (Model={updated.default_model}, Thinking={updated.thinking_mode}/{updated.default_reasoning_effort}, "
+        f"AutoRepair={updated.enable_auto_repair}, AutoContinue={updated.enable_auto_continue}, "
+        f"ContextCompress={updated.enable_context_compression}, BuiltinSearch={updated.enable_builtin_websearch})"
+    )
     res_data = updated.model_dump()
     res_data["auto_start"] = is_auto_start_enabled()
     return {"status": "ok", "config": res_data}
 
+
+@app.get("/api/stats")
+def get_stats():
+    snap = metrics.snapshot()
+    snap["version"] = "2.0.0"
+    snap["upstream_base_url"] = config.upstream_base_url
+    snap["default_model"] = config.default_model
+    snap["context_length"] = config.context_length
+    snap["max_output_tokens"] = config.max_output_tokens
+    return snap
+
+
+@app.get("/api/logs")
+def get_logs(limit: int = 150):
+    return {"logs": log_buffer.get_recent(limit=limit)}
+
+
+@app.post("/api/logs/clear")
+def clear_logs():
+    log_buffer.clear()
+    return {"status": "ok"}
+
+
 @app.get("/api/autostart")
 def get_autostart():
     return {"enabled": is_auto_start_enabled()}
+
 
 @app.post("/api/autostart")
 async def update_autostart(req: Request):
@@ -108,11 +149,11 @@ async def test_upstream(req: Request):
     url = data.get("upstream_base_url", config.upstream_base_url).rstrip("/")
     api_key = data.get("upstream_api_key", config.upstream_api_key)
     proxy_url = data.get("upstream_proxy", config.upstream_proxy)
-    
+
     headers = {}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-        
+
     test_target = f"{url}/v1/models" if not url.endswith("/v1") else f"{url}/models"
     start_time = time.time()
     try:
@@ -126,7 +167,7 @@ async def test_upstream(req: Request):
                 "ok": resp.is_success,
                 "status_code": resp.status_code,
                 "latency_ms": latency,
-                "message": f"HTTP Status {resp.status_code}"
+                "message": f"HTTP Status {resp.status_code}",
             }
     except Exception as e:
         latency = int((time.time() - start_time) * 1000)
@@ -134,8 +175,56 @@ async def test_upstream(req: Request):
             "ok": False,
             "status_code": 0,
             "latency_ms": latency,
-            "message": str(e)
+            "message": str(e),
         }
+
+
+@app.post("/api/test-tool-call")
+async def test_tool_call():
+    """Runs an end-to-end Tool Calling + Thinking diagnostic probe against current upstream."""
+    start_time = time.time()
+    try:
+        probe_req = ChatCompletionRequest(
+            model=config.default_model,
+            stream=False,
+            reasoning_effort="low",
+            messages=[
+                ChatMessage(role="user", content="Please call get_weather for Beijing in celsius."),
+            ],
+            tools=[
+                Tool(
+                    type="function",
+                    function=ToolFunction(
+                        name="get_weather",
+                        description="Get current weather for a city",
+                        parameters={
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string"},
+                                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                            },
+                            "required": ["city"],
+                        },
+                    ),
+                )
+            ],
+            tool_choice="required",
+        )
+        res = await handle_chat_completion(probe_req)
+        latency = int((time.time() - start_time) * 1000)
+        msg = res.get("choices", [{}])[0].get("message", {})
+        tcs = msg.get("tool_calls") or []
+        return {
+            "ok": bool(tcs),
+            "latency_ms": latency,
+            "has_reasoning": bool(msg.get("reasoning_content")),
+            "tool_calls": tcs,
+            "content": msg.get("content"),
+        }
+    except Exception as e:
+        latency = int((time.time() - start_time) * 1000)
+        return {"ok": False, "latency_ms": latency, "error": str(e)}
+
 
 @app.get("/")
 @app.get("/v1")
@@ -148,7 +237,12 @@ def healthz(req: Request):
         admin_html = STATIC_DIR / "admin.html"
         if admin_html.exists():
             return FileResponse(admin_html)
-    return {"status": "ok", "service": "DeepSeek Tool Calling Proxy", "upstream": config.upstream_base_url}
+    return {
+        "status": "ok",
+        "version": "2.0.0",
+        "service": "DeepSeek Tool Calling Proxy",
+        "upstream": config.upstream_base_url,
+    }
 
 
 # ==================== OpenAI Chat Completions Protocol ====================
@@ -177,6 +271,11 @@ def _build_openai_model_entry(mid: str) -> Dict[str, Any]:
             "tool_calling": True,
             "function_calling": True,
             "reasoning": True,
+            "extended_thinking": True,
+            "long_context": True,
+            "context_compression": bool(getattr(config, "enable_context_compression", True)),
+            "auto_continue": bool(getattr(config, "enable_auto_continue", True)),
+            "auto_repair": bool(getattr(config, "enable_auto_repair", True)),
             "streaming": True,
             "vision": True,
         },
@@ -186,6 +285,11 @@ def _build_openai_model_entry(mid: str) -> Dict[str, Any]:
             "parallel_tool_calls",
             "max_tokens",
             "max_completion_tokens",
+            "reasoning_effort",
+            "reasoning",
+            "enable_thinking",
+            "thinking",
+            "verbosity",
             "temperature",
             "top_p",
             "stop",
@@ -208,11 +312,11 @@ def list_models():
         "deepseek-chat",
         "deepseek-reasoner",
         "deepseek-ai/DeepSeek-V3",
-        "deepseek-ai/DeepSeek-R1"
+        "deepseek-ai/DeepSeek-R1",
     ]))
     return {
         "object": "list",
-        "data": [_build_openai_model_entry(mid) for mid in model_ids]
+        "data": [_build_openai_model_entry(mid) for mid in model_ids],
     }
 
 
@@ -220,6 +324,7 @@ def list_models():
 @app.get("/models/{model_id:path}")
 def retrieve_model(model_id: str):
     return _build_openai_model_entry(model_id)
+
 
 @app.post("/v1/chat/completions")
 @app.post("/chat/completions")
@@ -241,13 +346,27 @@ async def chat_completions(
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Accel-Buffering": "no"
-            }
+                "X-Accel-Buffering": "no",
+            },
         )
     else:
         return JSONResponse(content=result)
 
+
 # ==================== OpenAI Responses API Protocol ====================
+
+@app.post("/v1/responses/input_tokens")
+@app.post("/responses/input_tokens")
+async def responses_input_tokens(
+    req: Request,
+    authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str] = Header(None),
+    api_key: Optional[str] = Header(None),
+):
+    verify_api_key(authorization=authorization, x_api_key=x_api_key, api_key=api_key)
+    body = await req.json()
+    return JSONResponse(content=handle_responses_input_tokens(body))
+
 
 @app.post("/v1/responses")
 @app.post("/responses")
@@ -269,11 +388,24 @@ async def create_response(
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Accel-Buffering": "no"
-            }
+                "X-Accel-Buffering": "no",
+            },
         )
     else:
         return JSONResponse(content=result)
+
+
+@app.get("/v1/responses/{response_id}/input_items")
+@app.get("/responses/{response_id}/input_items")
+def read_response_input_items(
+    response_id: str,
+    authorization: Optional[str] = Header(None),
+    x_api_key: Optional[str] = Header(None),
+    api_key: Optional[str] = Header(None),
+):
+    verify_api_key(authorization=authorization, x_api_key=x_api_key, api_key=api_key)
+    return get_stored_input_items(response_id)
+
 
 @app.get("/v1/responses/{response_id}")
 @app.get("/responses/{response_id}")
@@ -296,11 +428,12 @@ def delete_response(
     api_key: Optional[str] = Header(None),
 ):
     verify_api_key(authorization=authorization, x_api_key=x_api_key, api_key=api_key)
-    from responses_handler import RESPONSE_STORE, RESPONSE_HISTORY
     existed = response_id in RESPONSE_STORE
     RESPONSE_STORE.pop(response_id, None)
     RESPONSE_HISTORY.pop(response_id, None)
+    RESPONSE_INPUT_ITEMS.pop(response_id, None)
     return {"id": response_id, "object": "response", "deleted": existed}
+
 
 # ==================== Anthropic Protocol ====================
 
@@ -337,6 +470,7 @@ def list_anthropic_models():
 def retrieve_anthropic_model(model_id: str):
     return _build_anthropic_model_entry(model_id)
 
+
 @app.post("/anthropic/v1/messages/count_tokens")
 @app.post("/v1/messages/count_tokens")
 async def anthropic_count_tokens(
@@ -355,7 +489,7 @@ async def anthropic_count_tokens(
 async def anthropic_messages(
     req: Request,
     authorization: Optional[str] = Header(None),
-    x_api_key: Optional[str] = Header(None)
+    x_api_key: Optional[str] = Header(None),
 ):
     verify_api_key(authorization=authorization, x_api_key=x_api_key)
     body = await req.json()
@@ -369,14 +503,15 @@ async def anthropic_messages(
             headers={
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",
-                "X-Accel-Buffering": "no"
-            }
+                "X-Accel-Buffering": "no",
+            },
         )
     else:
         return JSONResponse(content=result)
 
+
 if __name__ == "__main__":
-    print(f"Starting Tool Calling Proxy on {config.proxy_host}:{config.proxy_port}")
-    print(f"Upstream Base URL: {config.upstream_base_url}")
-    print("Protocols supported: OpenAI /v1/chat/completions, OpenAI /v1/responses, Anthropic /anthropic/v1/messages")
+    proxy_log(f"Starting Tool Calling Proxy v2.0 on {config.proxy_host}:{config.proxy_port}")
+    proxy_log(f"Upstream Base URL: {config.upstream_base_url}")
+    proxy_log("Protocols: OpenAI /v1/chat/completions, OpenAI /v1/responses, Anthropic /anthropic/v1/messages")
     uvicorn.run(app, host=config.proxy_host, port=config.proxy_port)

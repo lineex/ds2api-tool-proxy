@@ -2,7 +2,13 @@ import json
 import re
 from typing import List, Dict, Any, Union, Optional
 from models import ChatMessage, Tool
-from prompt_injector import format_tools_as_xml_prompt
+from prompt_injector import (
+    format_tools_as_xml_prompt,
+    build_thinking_prompt,
+    build_response_format_prompt,
+)
+from context_manager import compact_messages_for_context
+from metrics import metrics, proxy_log
 
 
 def serialize_param_value(val: Any) -> str:
@@ -34,10 +40,16 @@ def extract_text_from_content(content: Union[str, List[Any], Any]) -> str:
                     parts.append(p["text"])
                 elif p_type == "tool_reference" and p.get("tool_name"):
                     parts.append(f"[Tool Reference: {p['tool_name']}]")
-                elif p_type in ("image", "image_url"):
+                elif p_type in ("image", "image_url", "input_image"):
                     parts.append("[Image]")
+                elif p_type == "document":
+                    src = p.get("source") or {}
+                    if isinstance(src, dict) and isinstance(src.get("data"), str) and src.get("media_type", "").startswith("text/"):
+                        parts.append(src["data"])
+                    else:
+                        title = p.get("title") or "Document"
+                        parts.append(f"[Document: {title}]")
                 else:
-                    # Preserve non-empty structured tool outputs cleanly
                     try:
                         parts.append(json.dumps(p, ensure_ascii=False))
                     except Exception:
@@ -63,6 +75,12 @@ def convert_messages(
     tools: Optional[List[Tool]] = None,
     tool_choice: Any = None,
     parallel_tool_calls: Optional[bool] = None,
+    thinking_enabled: bool = False,
+    thinking_effort: Optional[str] = None,
+    thinking_budget: Optional[int] = None,
+    response_format: Optional[Dict[str, Any]] = None,
+    enable_context_compression: Optional[bool] = None,
+    max_input_tokens: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     converted: List[Dict[str, Any]] = []
 
@@ -115,7 +133,6 @@ def convert_messages(
             i += 1
 
         elif role == "tool":
-            # Collect all consecutive tool response messages into a single merged user turn
             tool_responses = []
             while i < len(messages) and messages[i].role == "tool":
                 curr_msg = messages[i]
@@ -132,8 +149,7 @@ def convert_messages(
             converted.append({"role": role, "content": content})
             i += 1
 
-    # Merge consecutive same-role messages (prevents Jinja template errors/drops in local LLMs)
-    # and consolidate all system messages at index 0.
+    # Merge consecutive same-role messages and consolidate all system messages at index 0
     system_parts: List[str] = []
     non_system: List[Dict[str, Any]] = []
     for m in converted:
@@ -156,18 +172,59 @@ def convert_messages(
         final_msgs.append({"role": "system", "content": "\n\n".join(system_parts)})
     final_msgs.extend(non_system)
 
-    # Inject tool system prompt if tools exist (skip if already injected)
+    extra_system_sections: List[str] = []
+
+    # 1. Inject tool system prompt if tools exist (skip if already injected)
     if tools:
-        has_injected_tools = bool(final_msgs and final_msgs[0]["role"] == "system" and "<tools>" in final_msgs[0]["content"] and "</tools>" in final_msgs[0]["content"])
+        has_injected_tools = bool(
+            final_msgs
+            and final_msgs[0]["role"] == "system"
+            and "<tools>" in final_msgs[0]["content"]
+            and "</tools>" in final_msgs[0]["content"]
+        )
         if not has_injected_tools:
-            tool_prompt = format_tools_as_xml_prompt(
-                tools,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
+            extra_system_sections.append(
+                format_tools_as_xml_prompt(
+                    tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                )
             )
-            if final_msgs and final_msgs[0]["role"] == "system":
-                final_msgs[0]["content"] = (final_msgs[0]["content"] + "\n\n" + tool_prompt).strip()
-            else:
-                final_msgs.insert(0, {"role": "system", "content": tool_prompt})
+
+    # 2. Inject effort-calibrated thinking guidance if enabled
+    if thinking_enabled and thinking_effort:
+        has_thinking_guide = bool(
+            final_msgs
+            and final_msgs[0]["role"] == "system"
+            and "[Enhanced Reasoning Mode:" in final_msgs[0]["content"]
+        )
+        if not has_thinking_guide:
+            extra_system_sections.append(
+                build_thinking_prompt(
+                    effort=thinking_effort,
+                    has_tools=bool(tools),
+                    budget_tokens=thinking_budget,
+                )
+            )
+
+    # 3. Inject structured JSON output guidance if json_schema / json_object requested
+    if response_format:
+        rf_prompt = build_response_format_prompt(response_format)
+        if rf_prompt:
+            extra_system_sections.append(rf_prompt)
+
+    if extra_system_sections:
+        addon = "\n\n".join(extra_system_sections)
+        if final_msgs and final_msgs[0]["role"] == "system":
+            final_msgs[0]["content"] = (final_msgs[0]["content"] + "\n\n" + addon).strip()
+        else:
+            final_msgs.insert(0, {"role": "system", "content": addon})
+
+    # 4. Proactive long-context compaction if input approaches configured context ceiling
+    if enable_context_compression and max_input_tokens and max_input_tokens > 0:
+        final_msgs, was_compacted = compact_messages_for_context(final_msgs, max_input_tokens=max_input_tokens)
+        if was_compacted:
+            metrics.inc("context_compressions")
+            proxy_log(f"[ContextManager] Proactively compacted long conversation to fit <= {max_input_tokens} input tokens.")
 
     return final_msgs

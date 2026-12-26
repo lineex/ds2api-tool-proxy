@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from config import config
 from models import ChatCompletionRequest, ChatMessage, Tool, ToolFunction, ToolCall, FunctionCall
 from message_converter import convert_messages
+from prompt_injector import resolve_thinking_config
 from tool_validator import is_tool_choice_none
 from web_search_executor import BUILTIN_WEBSEARCH_TOOLS
 from agent_loop import iter_agent_events, lines_to_events
@@ -18,24 +19,58 @@ from proxy import (
     _extract_chunk_fields,
 )
 from http_client import stream_upstream_lines
+from context_manager import estimate_tokens, estimate_messages_tokens
+from metrics import metrics, proxy_log
 
 RESPONSE_STORE: Dict[str, Dict[str, Any]] = {}
 RESPONSE_HISTORY: Dict[str, List[ChatMessage]] = {}
+RESPONSE_INPUT_ITEMS: Dict[str, List[Dict[str, Any]]] = {}
 MAX_STORE_SIZE = 500
+RESPONSES_ARG_CHUNK_SIZE = 4096
 
 
 def generate_response_id() -> str:
     return f"resp_{uuid.uuid4().hex[:20]}"
 
 
-def _save_stored_response(resp_id: str, resp_obj: Dict[str, Any], messages: List[ChatMessage]):
+def _save_stored_response(
+    resp_id: str,
+    resp_obj: Dict[str, Any],
+    messages: List[ChatMessage],
+    raw_input_items: Optional[List[Dict[str, Any]]] = None,
+):
     if len(RESPONSE_STORE) > MAX_STORE_SIZE:
         oldest_keys = list(RESPONSE_STORE.keys())[:100]
         for k in oldest_keys:
             RESPONSE_STORE.pop(k, None)
             RESPONSE_HISTORY.pop(k, None)
+            RESPONSE_INPUT_ITEMS.pop(k, None)
     RESPONSE_STORE[resp_id] = resp_obj
     RESPONSE_HISTORY[resp_id] = list(messages)
+    if raw_input_items is not None:
+        RESPONSE_INPUT_ITEMS[resp_id] = list(raw_input_items)
+
+
+def _normalize_text_format(text_cfg: Any) -> Optional[Dict[str, Any]]:
+    """Converts Responses API `text.format` to Chat Completions `response_format`."""
+    if not isinstance(text_cfg, dict):
+        return None
+    fmt = text_cfg.get("format")
+    if not isinstance(fmt, dict):
+        return None
+    f_type = str(fmt.get("type", "")).strip().lower()
+    if f_type == "json_object":
+        return {"type": "json_object"}
+    if f_type == "json_schema":
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": fmt.get("name", "response"),
+                "schema": fmt.get("schema", {}),
+                "strict": fmt.get("strict", True),
+            },
+        }
+    return None
 
 
 def parse_tool_dict(t: Dict[str, Any]) -> Tool:
@@ -47,26 +82,47 @@ def parse_tool_dict(t: Dict[str, Any]) -> Tool:
                 name=fn_dict.get("name") or t.get("name") or t.get("type", "tool"),
                 description=fn_dict.get("description", ""),
                 parameters=fn_dict.get("parameters") or {"type": "object", "properties": {}},
+                strict=fn_dict.get("strict"),
             ),
         )
     else:
-        t_type = t.get("type", "function")
+        t_type = str(t.get("type", "function"))
         t_name = t.get("name") or t_type or "tool"
         t_desc = t.get("description", "")
         t_params = t.get("parameters")
-        if t_params is None and t_type in ("web_search", "web_search_preview"):
-            t_desc = t_desc or "Search the web for current information."
-            t_params = {
-                "type": "object",
-                "properties": {"query": {"type": "string", "description": "Search query"}},
-                "required": ["query"],
-            }
+        if t_params is None:
+            if t_type in ("web_search", "web_search_preview"):
+                t_desc = t_desc or "Search the web for current information."
+                t_params = {
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "description": "Search query"}},
+                    "required": ["query"],
+                }
+            elif t_type == "custom":
+                t_desc = t_desc or f"Custom freeform tool {t_name}"
+                t_params = {
+                    "type": "object",
+                    "properties": {"input": {"type": "string", "description": "Raw freeform input payload"}},
+                    "required": ["input"],
+                }
+            elif t_type in ("shell", "local_shell"):
+                t_desc = t_desc or "Execute a local shell command."
+                t_params = {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "array", "items": {"type": "string"}},
+                        "workdir": {"type": "string"},
+                        "timeout_ms": {"type": "integer"},
+                    },
+                    "required": ["command"],
+                }
         return Tool(
             type=t_type,
             function=ToolFunction(
                 name=t_name,
                 description=t_desc,
                 parameters=t_params or {"type": "object", "properties": {}},
+                strict=t.get("strict"),
             ),
         )
 
@@ -101,7 +157,18 @@ def parse_responses_input(input_data: Any, instructions: str = "") -> List[ChatM
                         fn_args = json.dumps(fn_args, ensure_ascii=False)
                     tc = ToolCall(id=call_id, type="function", function=FunctionCall(name=fn_name, arguments=fn_args))
                     pending_tool_calls.append(tc)
-                elif item_type == "function_call_output":
+                elif item_type == "custom_tool_call":
+                    call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                    fn_name = item.get("name", "custom")
+                    raw_in = item.get("input", "")
+                    fn_args = json.dumps({"input": raw_in}, ensure_ascii=False)
+                    pending_tool_calls.append(ToolCall(id=call_id, type="function", function=FunctionCall(name=fn_name, arguments=fn_args)))
+                elif item_type == "local_shell_call":
+                    call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:12]}"
+                    action = item.get("action") or {}
+                    fn_args = json.dumps(action if isinstance(action, dict) else {"command": action}, ensure_ascii=False)
+                    pending_tool_calls.append(ToolCall(id=call_id, type="function", function=FunctionCall(name="local_shell", arguments=fn_args)))
+                elif item_type in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
                     flush_pending_calls()
                     call_id = item.get("call_id", "")
                     output_val = item.get("output", "")
@@ -168,6 +235,23 @@ def _append_output_to_history(base_messages: List[ChatMessage], output_items: Li
     return updated
 
 
+def handle_responses_input_tokens(body: Dict[str, Any]) -> Dict[str, Any]:
+    total = (
+        estimate_tokens(body.get("instructions"))
+        + estimate_tokens(body.get("input"))
+        + estimate_tokens(body.get("tools"))
+    )
+    return {"object": "response.input_tokens", "input_tokens": max(1, total)}
+
+
+def _extract_raw_input_items(input_data: Any) -> List[Dict[str, Any]]:
+    if isinstance(input_data, str):
+        return [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": input_data}]}]
+    if isinstance(input_data, list):
+        return [item if isinstance(item, dict) else {"type": "message", "role": "user", "content": str(item)} for item in input_data]
+    return []
+
+
 async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[str] = None):
     requested_model = body.get("model", config.default_model)
     target_model = map_model_name(requested_model)
@@ -178,6 +262,8 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
     parallel_tool_calls = body.get("parallel_tool_calls")
     max_tokens = body.get("max_output_tokens") or body.get("max_tokens")
     previous_response_id = body.get("previous_response_id")
+    reasoning_cfg = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else None
+    response_format = _normalize_text_format(body.get("text"))
     stream = body.get("stream", False)
 
     messages: List[ChatMessage] = []
@@ -194,7 +280,27 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
     else:
         messages = parse_responses_input(input_data, instructions)
 
+    raw_input_items = _extract_raw_input_items(input_data)
     parsed_tools = [parse_tool_dict(t) for t in tools if isinstance(t, dict)] if tools else None
+
+    thinking_enabled, thinking_effort, thinking_budget = resolve_thinking_config(
+        model=requested_model,
+        reasoning=reasoning_cfg,
+        config_thinking_mode=getattr(config, "thinking_mode", "auto"),
+        config_default_effort=getattr(config, "default_reasoning_effort", "high"),
+    )
+
+    metrics.record_request(
+        protocol="responses",
+        model=requested_model,
+        stream=bool(stream),
+        tools_count=len(parsed_tools or []),
+        thinking_effort=thinking_effort if thinking_enabled else "off",
+    )
+    proxy_log(
+        f"[Responses] Create request -> Model: {requested_model}, Stream: {stream}, "
+        f"Tools: {len(parsed_tools or [])}, Thinking: {thinking_effort if thinking_enabled else 'off'}"
+    )
 
     chat_req = ChatCompletionRequest(
         model=requested_model,
@@ -206,10 +312,12 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
         temperature=body.get("temperature"),
         top_p=body.get("top_p"),
         max_tokens=max_tokens,
+        response_format=response_format,
+        reasoning=reasoning_cfg,
     )
 
     if not stream:
-        result = await handle_chat_completion(chat_req, auth_header=auth_header)
+        result = await handle_chat_completion(chat_req, auth_header=auth_header, protocol_label="responses")
         resp_id = generate_response_id()
 
         choices = result.get("choices", [])
@@ -228,7 +336,7 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
                     "type": "reasoning",
                     "status": "completed",
                     "content": [{"type": "text", "text": reasoning}],
-                    "summary": [],
+                    "summary": [{"type": "summary_text", "text": reasoning}],
                 })
 
             if content:
@@ -277,7 +385,12 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
         if status_val == "incomplete":
             resp_object["incomplete_details"] = {"reason": "max_output_tokens"}
 
-        _save_stored_response(resp_id, resp_object, _append_output_to_history(messages, output_items))
+        _save_stored_response(
+            resp_id,
+            resp_object,
+            _append_output_to_history(messages, output_items),
+            raw_input_items=raw_input_items,
+        )
         return resp_object
 
     upstream_url, fallback_url = build_upstream_urls(config.upstream_base_url)
@@ -296,14 +409,29 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
     )
     effective_tools = parsed_tools or (BUILTIN_WEBSEARCH_TOOLS if builtin_websearch_active else None)
 
+    ctx_limit = max(8192, int(getattr(config, "context_length", 1048576) or 1048576))
+    soft_input_cap = max(4096, ctx_limit - 8192)
+
     converted_msgs = convert_messages(
         chat_req.messages,
         tools=effective_tools,
         tool_choice=chat_req.tool_choice,
         parallel_tool_calls=chat_req.parallel_tool_calls,
+        thinking_enabled=thinking_enabled,
+        thinking_effort=thinking_effort,
+        thinking_budget=thinking_budget,
+        response_format=response_format,
+        enable_context_compression=bool(getattr(config, "enable_context_compression", True)),
+        max_input_tokens=soft_input_cap,
     )
-    payload = build_clean_payload(chat_req, converted_msgs)
+    payload = build_clean_payload(
+        chat_req,
+        converted_msgs,
+        thinking_enabled=thinking_enabled,
+        thinking_effort=thinking_effort,
+    )
     payload["model"] = target_model
+    est_in_tokens = estimate_messages_tokens(converted_msgs)
 
     events_gen = iter_agent_events(
         upstream_url=upstream_url,
@@ -319,7 +447,14 @@ async def handle_responses_create(body: Dict[str, Any], auth_header: Optional[st
         requested_max_tokens=max_tokens,
         builtin_websearch_active=builtin_websearch_active,
     )
-    return _render_responses_stream(events_gen, chat_req, requested_model, history_messages=messages)
+    return _render_responses_stream(
+        events_gen,
+        chat_req,
+        requested_model,
+        history_messages=messages,
+        raw_input_items=raw_input_items,
+        est_in_tokens=est_in_tokens,
+    )
 
 
 async def _render_responses_stream(
@@ -327,6 +462,8 @@ async def _render_responses_stream(
     chat_req: ChatCompletionRequest,
     model: str,
     history_messages: Optional[List[ChatMessage]] = None,
+    raw_input_items: Optional[List[Dict[str, Any]]] = None,
+    est_in_tokens: int = 10,
 ) -> AsyncGenerator[str, None]:
     resp_id = generate_response_id()
     created_at = int(time.time())
@@ -364,13 +501,30 @@ async def _render_responses_stream(
         nonlocal reasoning_open, output_index, reasoning_item_id, accumulated_reasoning
         out: List[str] = []
         if reasoning_open:
+            summary_part = {"type": "summary_text", "text": accumulated_reasoning}
             item = {
                 "id": reasoning_item_id,
                 "type": "reasoning",
                 "status": "completed",
                 "content": [{"type": "text", "text": accumulated_reasoning}],
-                "summary": [],
+                "summary": [summary_part],
             }
+            out.append(emit({
+                "type": "response.reasoning_summary_text.done",
+                "response_id": resp_id,
+                "item_id": reasoning_item_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "text": accumulated_reasoning,
+            }))
+            out.append(emit({
+                "type": "response.reasoning_summary_part.done",
+                "response_id": resp_id,
+                "item_id": reasoning_item_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "part": summary_part,
+            }))
             out.append(emit({
                 "type": "response.reasoning_text.done",
                 "response_id": resp_id,
@@ -436,6 +590,8 @@ async def _render_responses_stream(
         if kind == "meta":
             if val.get("usage"):
                 usage_data = val["usage"]
+        elif kind == "ping":
+            yield ": keep-alive\n\n"
         elif kind == "reasoning":
             for s in close_message():
                 yield s
@@ -446,8 +602,24 @@ async def _render_responses_stream(
                     "output_index": output_index,
                     "item": {"id": reasoning_item_id, "type": "reasoning", "status": "in_progress", "summary": []},
                 })
+                yield emit({
+                    "type": "response.reasoning_summary_part.added",
+                    "response_id": resp_id,
+                    "item_id": reasoning_item_id,
+                    "output_index": output_index,
+                    "summary_index": 0,
+                    "part": {"type": "summary_text", "text": ""},
+                })
                 reasoning_open = True
             accumulated_reasoning += val
+            yield emit({
+                "type": "response.reasoning_summary_text.delta",
+                "response_id": resp_id,
+                "item_id": reasoning_item_id,
+                "output_index": output_index,
+                "summary_index": 0,
+                "delta": val,
+            })
             yield emit({
                 "type": "response.reasoning_text.delta",
                 "response_id": resp_id,
@@ -492,6 +664,7 @@ async def _render_responses_stream(
                 raw_id = tc.id
                 fc_id = raw_id if raw_id.startswith("fc_") else f"fc_{raw_id}"
                 fn = tc.function
+                args_str = fn.arguments if isinstance(fn.arguments, str) else json.dumps(fn.arguments, ensure_ascii=False)
                 fc_added = {
                     "id": fc_id,
                     "type": "function_call",
@@ -506,11 +679,16 @@ async def _render_responses_stream(
                     "status": "completed",
                     "name": fn.name,
                     "call_id": raw_id,
-                    "arguments": fn.arguments,
+                    "arguments": args_str,
                 }
                 yield emit({"type": "response.output_item.added", "response_id": resp_id, "output_index": output_index, "item": fc_added})
-                yield emit({"type": "response.function_call_arguments.delta", "response_id": resp_id, "item_id": fc_id, "output_index": output_index, "delta": fn.arguments})
-                yield emit({"type": "response.function_call_arguments.done", "response_id": resp_id, "item_id": fc_id, "output_index": output_index, "name": fn.name, "arguments": fn.arguments})
+                if len(args_str) <= RESPONSES_ARG_CHUNK_SIZE:
+                    yield emit({"type": "response.function_call_arguments.delta", "response_id": resp_id, "item_id": fc_id, "output_index": output_index, "delta": args_str})
+                else:
+                    for pos in range(0, len(args_str), RESPONSES_ARG_CHUNK_SIZE):
+                        piece = args_str[pos : pos + RESPONSES_ARG_CHUNK_SIZE]
+                        yield emit({"type": "response.function_call_arguments.delta", "response_id": resp_id, "item_id": fc_id, "output_index": output_index, "delta": piece})
+                yield emit({"type": "response.function_call_arguments.done", "response_id": resp_id, "item_id": fc_id, "output_index": output_index, "name": fn.name, "arguments": args_str})
                 yield emit({"type": "response.output_item.done", "response_id": resp_id, "output_index": output_index, "item": fc_done})
                 final_output_items.append(fc_done)
                 output_index += 1
@@ -528,8 +706,9 @@ async def _render_responses_stream(
 
     has_fc = any(item.get("type") == "function_call" for item in final_output_items)
     is_incomplete = final_finish == "length" and not has_fc
-    in_tok = usage_data.get("prompt_tokens") or 10
-    out_tok = usage_data.get("completion_tokens") or max(len(json.dumps(final_output_items, ensure_ascii=False)) // 4, 1)
+    in_tok = usage_data.get("prompt_tokens") or est_in_tokens or 10
+    out_tok = usage_data.get("completion_tokens") or max(len(json.dumps(final_output_items, ensure_ascii=False)) // 3, 1)
+    metrics.record_usage(in_tok, out_tok)
 
     final_resp_obj = {
         "id": resp_id,
@@ -550,7 +729,12 @@ async def _render_responses_stream(
     else:
         yield emit({"type": "response.completed", "response": final_resp_obj})
 
-    _save_stored_response(resp_id, final_resp_obj, _append_output_to_history(history_messages or chat_req.messages, final_output_items))
+    _save_stored_response(
+        resp_id,
+        final_resp_obj,
+        _append_output_to_history(history_messages or chat_req.messages, final_output_items),
+        raw_input_items=raw_input_items,
+    )
 
 
 async def stream_responses_create(
@@ -569,3 +753,16 @@ def get_stored_response(response_id: str):
     if response_id in RESPONSE_STORE:
         return RESPONSE_STORE[response_id]
     raise HTTPException(status_code=404, detail="Response ID not found")
+
+
+def get_stored_input_items(response_id: str) -> Dict[str, Any]:
+    if response_id not in RESPONSE_STORE:
+        raise HTTPException(status_code=404, detail="Response ID not found")
+    items = RESPONSE_INPUT_ITEMS.get(response_id, [])
+    return {
+        "object": "list",
+        "data": items,
+        "first_id": items[0].get("id") if items and isinstance(items[0], dict) else None,
+        "last_id": items[-1].get("id") if items and isinstance(items[-1], dict) else None,
+        "has_more": False,
+    }

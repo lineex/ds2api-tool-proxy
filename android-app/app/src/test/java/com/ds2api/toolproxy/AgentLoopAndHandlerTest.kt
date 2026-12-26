@@ -99,4 +99,77 @@ class AgentLoopAndHandlerTest {
         assertEquals("assistant", parsed[2].role)
         assertEquals("tool", parsed[3].role)
     }
+
+    @Test
+    fun unclosedThinkBeforeToolCallAndAutoContinueAndCompaction() = runBlocking {
+        // 1. Unclosed <think> followed directly by <tool_calls> must still parse tool call cleanly
+        val parser = com.ds2api.toolproxy.core.UnifiedStreamParser(
+            hasTools = true,
+            tools = listOf(
+                Tool(
+                    type = "function",
+                    function = ToolFunction(
+                        name = "websearch",
+                        parameters = JSONObject("""{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}"""),
+                    ),
+                ),
+            ),
+        )
+        val evts = ArrayList<AgentEvent>()
+        evts.addAll(parser.feed("<think>Analyzing user query without closing tag..."))
+        evts.addAll(parser.feed("""<tool_calls><invoke name="websearch"><parameter name="query">deepseek</parameter></invoke></tool_calls>"""))
+        evts.addAll(parser.finalize())
+        val calls = evts.filterIsInstance<AgentEvent.ToolCalls>().flatMap { it.calls }
+        assertEquals(1, calls.size)
+        assertEquals("websearch", calls[0].function.name)
+
+        // 2. ContextManager compaction shrinks oversized history while preserving system + latest turn
+        val bigToolOut = "A".repeat(20000)
+        val msgs = listOf(
+            JSONObject().put("role", "system").put("content", "sys prompt"),
+            JSONObject().put("role", "user").put("content", "initial goal"),
+            JSONObject().put("role", "assistant").put("content", "<tool_calls><invoke name=\"read_file\"></invoke></tool_calls>"),
+            JSONObject().put("role", "user").put("content", "<tool_response name=\"read_file\">\n$bigToolOut\n</tool_response>"),
+            JSONObject().put("role", "assistant").put("content", "noted"),
+            JSONObject().put("role", "user").put("content", "final question"),
+        )
+        val (compacted, changed) = com.ds2api.toolproxy.core.ContextManager.compactMessagesForContext(msgs, maxInputTokens = 1500, preserveRecent = 2)
+        assertTrue(changed)
+        assertEquals("sys prompt", compacted[0].getString("content"))
+        assertTrue(compacted.last().getString("content").contains("final question"))
+
+        // 3. Auto-continue on finish_reason == "length" with overlap deduplication
+        ConfigManager.setInMemoryForTests(
+            ProxyConfig(enableAutoContinue = true, maxContinueRounds = 2),
+        )
+        var turn = 0
+        val contPayload = JSONObject()
+            .put("model", "dsv4")
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "write long essay")))
+            .put("stream", true)
+        val contEvts = AgentLoop.iterAgentEvents(
+            upstreamUrl = "http://mock/v1/chat/completions",
+            fallbackUrl = null,
+            payload = contPayload,
+            headers = emptyMap(),
+            streamFn = { _, _, _, _ ->
+                flow {
+                    turn++
+                    if (turn == 1) {
+                        emit("data: " + JSONObject().put("choices", JSONArray().put(JSONObject().put("delta", JSONObject().put("content", "Part one ends with hello world")).put("finish_reason", "length"))))
+                    } else {
+                        emit("data: " + JSONObject().put("choices", JSONArray().put(JSONObject().put("delta", JSONObject().put("content", "hello world and part two finishes.")).put("finish_reason", "stop"))))
+                    }
+                    emit("data: [DONE]")
+                }
+            },
+            extractChunkFn = OpenAiHandler::extractChunkFields,
+            computeMaxTokensFn = OpenAiHandler::computeEffectiveMaxTokens,
+            hasClientTools = false,
+            tools = null,
+        ).toList()
+        val combined = contEvts.filterIsInstance<AgentEvent.Text>().joinToString("") { it.text }
+        assertEquals(2, turn)
+        assertEquals("Part one ends with hello world and part two finishes.", combined)
+    }
 }

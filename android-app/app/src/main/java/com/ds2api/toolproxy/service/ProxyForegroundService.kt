@@ -71,11 +71,14 @@ class ProxyForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_RESTART -> {
+                val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else 0
                 ServiceCompat.startForeground(
                     this,
                     NOTIFICATION_ID,
                     buildNotification(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    fgType,
                 )
                 serviceScope.launch {
                     stopProxyInternal()
@@ -84,11 +87,14 @@ class ProxyForegroundService : Service() {
                 }
             }
             else -> {
+                val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                } else 0
                 ServiceCompat.startForeground(
                     this,
                     NOTIFICATION_ID,
                     buildNotification(),
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                    fgType,
                 )
                 serviceScope.launch {
                     startProxyInternal()

@@ -64,6 +64,25 @@ class UnifiedStreamParser(
             "<｜tool",
             "<think>",
             "<reasoning>",
+            "<thought>",
+            "<|thought|>",
+            "<｜thought｜>",
+        )
+
+        private val THINK_TAG_PAIRS = listOf(
+            "<think>" to "</think>",
+            "<reasoning>" to "</reasoning>",
+            "<thought>" to "</thought>",
+            "<|thought|>" to "<|/thought|>",
+            "<｜thought｜>" to "<｜/thought｜>",
+        )
+
+        private val IN_THINK_TOOL_ESCAPE_RE = Regex(
+            "<(?:[|｜]dsml[|｜])?(?:tool_calls?|function_calls?)\\s*>" +
+                "|<[|｜]\\s*tool[\\s_▁]*calls?[\\s_▁]*begin\\s*[|｜]>" +
+                "|<(?:minimax:tool_call|antml:function_calls)\\s*>" +
+                "|<invoke\\s+[^>]*name=",
+            RegexOption.IGNORE_CASE,
         )
 
         private val HALLUCINATION_MARKERS = listOf(
@@ -181,6 +200,19 @@ class UnifiedStreamParser(
             if (inThink) {
                 val low = textBuf.lowercase()
                 val closePos = low.indexOf(thinkCloseTag)
+
+                val escapePos = if (hasTools) {
+                    IN_THINK_TOOL_ESCAPE_RE.find(textBuf)?.range?.first ?: -1
+                } else -1
+
+                if (escapePos != -1 && (closePos == -1 || escapePos < closePos)) {
+                    val thinkChunk = textBuf.substring(0, escapePos)
+                    textBuf = textBuf.substring(escapePos)
+                    inThink = false
+                    if (thinkChunk.isNotEmpty()) events.add(AgentEvent.Reasoning(thinkChunk))
+                    continue
+                }
+
                 if (closePos != -1) {
                     val thinkChunk = textBuf.substring(0, closePos)
                     textBuf = textBuf.substring(closePos + thinkCloseTag.length)
@@ -188,7 +220,7 @@ class UnifiedStreamParser(
                     if (thinkChunk.isNotEmpty()) events.add(AgentEvent.Reasoning(thinkChunk))
                     continue
                 } else {
-                    val holdLen = thinkCloseTag.length
+                    val holdLen = max(thinkCloseTag.length, if (hasTools) 28 else 0)
                     if (textBuf.length > holdLen) {
                         val emitPart = textBuf.substring(0, textBuf.length - holdLen)
                         textBuf = textBuf.substring(textBuf.length - holdLen)
@@ -200,11 +232,13 @@ class UnifiedStreamParser(
 
             val low = textBuf.lowercase()
             var thinkPos = -1
+            var foundThinkOpenLen = 7
             var foundThinkClose = "</think>"
-            for ((tOpen, tClose) in listOf("<think>" to "</think>", "<reasoning>" to "</reasoning>")) {
+            for ((tOpen, tClose) in THINK_TAG_PAIRS) {
                 val idx = low.indexOf(tOpen)
                 if (idx != -1 && (thinkPos == -1 || idx < thinkPos)) {
                     thinkPos = idx
+                    foundThinkOpenLen = tOpen.length
                     foundThinkClose = tClose
                 }
             }
@@ -215,8 +249,7 @@ class UnifiedStreamParser(
             if (thinkPos != -1 && (toolPos == -1 || thinkPos < toolPos)) {
                 val pre = textBuf.substring(0, thinkPos)
                 if (pre.isNotEmpty()) emitText(pre, events)
-                val tagLen = if (foundThinkClose == "</think>") 7 else 11
-                textBuf = textBuf.substring(thinkPos + tagLen)
+                textBuf = textBuf.substring(thinkPos + foundThinkOpenLen)
                 inThink = true
                 thinkCloseTag = foundThinkClose
                 continue
@@ -378,7 +411,7 @@ class UnifiedStreamParser(
         val ltPos = buf.lastIndexOf('<')
         if (ltPos != -1) {
             val tail = buf.substring(ltPos).lowercase()
-            val prefixes = if (hasTools) LT_PREFIXES else listOf("<think>", "<reasoning>")
+            val prefixes = if (hasTools) LT_PREFIXES else listOf("<think>", "<reasoning>", "<thought>", "<|thought|>", "<｜thought｜>")
             if (prefixes.any { it.startsWith(tail) }) {
                 holdFrom = min(holdFrom, ltPos)
             }
@@ -558,10 +591,18 @@ class UnifiedStreamParser(
         val truncatedByLength = this.upstreamFinishReason.orEmpty().lowercase() == "length"
 
         if (inThink) {
-            val remThink = textBuf.replace("</think>", "").replace("</reasoning>", "").trim()
+            val remBuf = textBuf
             textBuf = ""
             inThink = false
-            if (remThink.isNotEmpty()) events.add(AgentEvent.Reasoning(remThink))
+            val escMatch = if (hasTools) IN_THINK_TOOL_ESCAPE_RE.find(remBuf) else null
+            if (escMatch != null) {
+                val thinkPart = remBuf.substring(0, escMatch.range.first).trim()
+                if (thinkPart.isNotEmpty()) events.add(AgentEvent.Reasoning(thinkPart))
+                textBuf = remBuf.substring(escMatch.range.first)
+            } else {
+                val remThink = Regex("</(?:think|reasoning|thought|[|｜]thought[|｜])>", RegexOption.IGNORE_CASE).replace(remBuf, "").trim()
+                if (remThink.isNotEmpty()) events.add(AgentEvent.Reasoning(remThink))
+            }
         }
 
         val leftover = when {

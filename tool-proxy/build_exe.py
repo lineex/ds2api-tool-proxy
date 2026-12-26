@@ -43,6 +43,8 @@ def build():
         "--hidden-import=tool_validator",
         "--hidden-import=web_search_executor",
         "--hidden-import=agent_loop",
+        "--hidden-import=context_manager",
+        "--hidden-import=metrics",
         "--hidden-import=stream_parser",
         "--hidden-import=message_converter",
         "--hidden-import=http_client",

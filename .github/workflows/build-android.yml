@@ -11,6 +11,9 @@ on:
       - "android-app/**"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -23,10 +26,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Ensure Android SDK 35 & Licenses
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -n "$SDK_ROOT" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          fi
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -34,19 +45,82 @@ jobs:
           gradle-version: "8.10.2"
 
       - name: Run JVM unit tests
-        run: gradle testDebugUnitTest --no-daemon
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle testDebugUnitTest --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-test.log
 
       - name: Build Debug & Release APKs
-        run: gradle assembleDebug assembleRelease --no-daemon
+        shell: bash
+        run: |
+          set -o pipefail
+          gradle assembleDebug assembleRelease --no-daemon --stacktrace 2>&1 | tee /tmp/gradle-build.log
+
+      - name: Emit failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          for log in /tmp/gradle-test.log /tmp/gradle-build.log; do
+            if [ -f "$log" ]; then
+              echo "=== Failure summary from $log ==="
+              grep -E "^e: |FAILED|FAILURE:|What went wrong:|Caused by:|Exception|AssertionError|> " "$log" | head -n 10 | while IFS= read -r line; do
+                echo "::error title=$(basename "$log")::${line}"
+              done
+            fi
+          done
+
+      - name: Package versioned APKs
+        shell: bash
+        run: |
+          mkdir -p release-apks
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts || echo "2.0.0")
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          DEBUG_APK=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          RELEASE_APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          if [ -n "$DEBUG_APK" ]; then
+            cp "$DEBUG_APK" "release-apks/DeepSeekToolProxy-v${VERSION}-debug.apk"
+          fi
+          if [ -n "$RELEASE_APK" ]; then
+            cp "$RELEASE_APK" "release-apks/DeepSeekToolProxy-v${VERSION}-release-unsigned.apk"
+          fi
+          ls -lh release-apks/
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: DeepSeekToolProxy-debug-apk
-          path: android-app/app/build/outputs/apk/debug/*.apk
+          path: android-app/release-apks/*-debug.apk
 
       - name: Upload Release (Unsigned) APK
         uses: actions/upload-artifact@v4
         with:
           name: DeepSeekToolProxy-release-unsigned-apk
-          path: android-app/app/build/outputs/apk/release/*.apk
+          path: android-app/release-apks/*-release-unsigned.apk
+
+      - name: Publish APK to GitHub Release
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${APP_VERSION}"
+          TITLE="DeepSeek Tool Proxy ${TAG} (Android APK)"
+          cat > /tmp/release-notes.md <<EOF
+          Automated Android APK build from commit \`${GITHUB_SHA::7}\`.
+
+          - **DeepSeekToolProxy-${TAG}-debug.apk**: Signed with standard debug key — install directly on Android 8.0+ (API 26+).
+          - **DeepSeekToolProxy-${TAG}-release-unsigned.apk**: Unsigned release build for custom keystore signing.
+
+          ### Highlights in ${TAG}
+          - Full OpenAI Chat Completions, OpenAI Responses API (incl. \`input_tokens\`), and Anthropic Messages API support
+          - Adaptive thinking / reasoning effort control (\`auto\` / \`always\` / \`off\`, \`low\` / \`medium\` / \`high\` / \`max\`)
+          - 1M context window smart 4-stage compaction + seamless auto-continue on length truncation
+          - Multi-attempt schema validation & self-repair + built-in WebSearch / WebFetch agent loop
+          EOF
+          sed -i 's/^          //' /tmp/release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-apks/*.apk --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md --latest
+          else
+            gh release create "$TAG" release-apks/*.apk --title "$TITLE" --notes-file /tmp/release-notes.md --latest
+          fi

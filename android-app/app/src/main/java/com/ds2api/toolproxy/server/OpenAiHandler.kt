@@ -3,8 +3,10 @@ package com.ds2api.toolproxy.server
 import com.ds2api.toolproxy.config.ConfigManager
 import com.ds2api.toolproxy.config.LogBus
 import com.ds2api.toolproxy.core.AgentLoop
+import com.ds2api.toolproxy.core.ContextManager
 import com.ds2api.toolproxy.core.ExtractedChunk
 import com.ds2api.toolproxy.core.MessageConverter
+import com.ds2api.toolproxy.core.PromptInjector
 import com.ds2api.toolproxy.core.ToolParser
 import com.ds2api.toolproxy.core.ToolValidator
 import com.ds2api.toolproxy.core.WebSearchExecutor
@@ -93,7 +95,7 @@ object OpenAiHandler {
             "deepseek-ai/deepseek-v4", "deepseek-flash", "dsv4",
             "default", "auto", "chat", "o1", "o3", "o4",
         )
-        val foreignPrefixes = listOf("deepseek", "claude-", "gpt-", "o1-", "o3-", "o4-", "codex")
+        val foreignPrefixes = listOf("deepseek", "claude-", "gpt-", "o1-", "o3-", "o4-", "codex", "gemini-")
         if (cleaned in aliases || foreignPrefixes.any { cleaned.startsWith(it) }) {
             return upstreamDefault
         }
@@ -112,8 +114,7 @@ object OpenAiHandler {
         val ctxLimit = cfg.contextLength.coerceAtLeast(8192)
         val maxOutCap = cfg.maxOutputTokens.coerceAtLeast(4096)
 
-        val inputChars = convertedMessages.sumOf { it.optString("content", "").length }
-        val estInputTokens = maxOf(64, inputChars / 3 + convertedMessages.size * 8)
+        val estInputTokens = maxOf(64, ContextManager.estimateMessagesTokens(convertedMessages))
         val remainingCtx = maxOf(4096, ctxLimit - estInputTokens - 1024)
 
         return if (requestedMaxTokens != null && requestedMaxTokens > 0) {
@@ -123,7 +124,12 @@ object OpenAiHandler {
         }
     }
 
-    fun buildCleanPayload(request: ChatCompletionRequest, convertedMessages: List<JSONObject>): JSONObject {
+    fun buildCleanPayload(
+        request: ChatCompletionRequest,
+        convertedMessages: List<JSONObject>,
+        thinkingEnabled: Boolean = false,
+        thinkingEffort: String? = null,
+    ): JSONObject {
         val payload = JSONObject()
         payload.put("model", mapModelName(request.model))
         val msgArr = JSONArray()
@@ -139,6 +145,14 @@ object OpenAiHandler {
         request.frequencyPenalty?.let { payload.put("frequency_penalty", it) }
         request.seed?.let { payload.put("seed", it) }
         request.responseFormat?.let { payload.put("response_format", it) }
+        val reqEff = request.reasoningEffort ?: request.reasoning?.optStringOrNull("effort")
+        if (!reqEff.isNullOrEmpty()) {
+            payload.put("reasoning_effort", reqEff)
+        } else if (thinkingEnabled && !thinkingEffort.isNullOrEmpty() && ConfigManager.config.thinkingMode == "always") {
+            payload.put("reasoning_effort", if (thinkingEffort == "max") "high" else thinkingEffort)
+        }
+        request.enableThinking?.let { payload.put("enable_thinking", it) }
+        request.chatTemplateKwargs?.let { payload.put("chat_template_kwargs", it) }
         return payload
     }
 
@@ -164,6 +178,7 @@ object OpenAiHandler {
                     deltaContent = delta.optStringOrNull("content") ?: ""
                     deltaReasoning = delta.optStringOrNull("reasoning_content")
                         ?: delta.optStringOrNull("reasoning")
+                        ?: delta.optStringOrNull("thinking")
                         ?: ""
                     deltaToolCalls = delta.optJSONArray("tool_calls")
                 }
@@ -235,8 +250,18 @@ object OpenAiHandler {
         val hasClientTools = !request.tools.isNullOrEmpty()
         val builtinWebsearchActive = !hasClientTools && cfg.enableBuiltinWebsearch && !ToolValidator.isToolChoiceNone(request.toolChoice)
         val effectiveTools = request.tools ?: if (builtinWebsearchActive) WebSearchExecutor.BUILTIN_WEBSEARCH_TOOLS else null
+        val thinkingCfg = PromptInjector.resolveThinkingConfig(
+            model = request.model,
+            reasoningEffort = request.reasoningEffort,
+            reasoning = request.reasoning,
+            enableThinking = request.enableThinking,
+            thinking = request.thinking,
+            thinkingBudget = request.thinkingBudget,
+            configThinkingMode = cfg.thinkingMode,
+            configDefaultEffort = cfg.defaultReasoningEffort,
+        )
 
-        LogBus.log("[Proxy] Chat -> Model: ${request.model ?: cfg.defaultModel}, Stream: ${request.stream}, Tools: ${request.tools?.size ?: 0}, BuiltinSearch: $builtinWebsearchActive")
+        LogBus.log("[Proxy] Chat -> Model: ${request.model ?: cfg.defaultModel}, Stream: ${request.stream}, Tools: ${request.tools?.size ?: 0}, Thinking: ${if (thinkingCfg.enabled) thinkingCfg.effort else "off"}")
 
         val headers = HashMap<String, String>()
         headers["Content-Type"] = "application/json"
@@ -246,13 +271,20 @@ object OpenAiHandler {
             headers["Authorization"] = authHeader
         }
 
+        val softInputCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
         val convertedMsgs = MessageConverter.convertMessages(
             messages = request.messages,
             tools = effectiveTools,
             toolChoice = request.toolChoice,
             parallelToolCalls = request.parallelToolCalls,
+            thinkingEnabled = thinkingCfg.enabled,
+            thinkingEffort = thinkingCfg.effort,
+            thinkingBudget = thinkingCfg.budgetTokens,
+            responseFormat = request.responseFormat,
+            enableContextCompression = cfg.enableContextCompression,
+            maxInputTokens = softInputCap,
         )
-        val payload = buildCleanPayload(request, convertedMsgs)
+        val payload = buildCleanPayload(request, convertedMsgs, thinkingCfg.enabled, thinkingCfg.effort)
         val requestedMax = request.maxTokens ?: request.maxCompletionTokens
         val respModel = request.model?.takeIf { it.isNotBlank() } ?: cfg.defaultModel
 
@@ -291,6 +323,7 @@ object OpenAiHandler {
                     if (!evt.chunkId.isNullOrEmpty()) chunkId = evt.chunkId
                     if (evt.usage != null) usageIn = evt.usage
                 }
+                is AgentEvent.Ping -> Unit
                 is AgentEvent.Reasoning -> reasoningParts.append(evt.text)
                 is AgentEvent.Text -> contentParts.append(evt.text)
                 is AgentEvent.ToolCalls -> parsedTcs.addAll(evt.calls)
@@ -396,6 +429,7 @@ object OpenAiHandler {
                     if (!evt.chunkId.isNullOrEmpty()) chunkId = evt.chunkId
                     if (evt.usage != null) usageData = evt.usage
                 }
+                is AgentEvent.Ping -> emit(": keep-alive\n\n")
                 is AgentEvent.Reasoning -> {
                     totalEmittedChars += evt.text.length
                     emit(formatOpenAiChunk(chunkId, modelName, JSONObject().put("reasoning_content", evt.text)))

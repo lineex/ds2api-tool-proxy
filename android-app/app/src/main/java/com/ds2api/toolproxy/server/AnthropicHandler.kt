@@ -2,6 +2,7 @@ package com.ds2api.toolproxy.server
 
 import com.ds2api.toolproxy.config.ConfigManager
 import com.ds2api.toolproxy.core.AgentLoop
+import com.ds2api.toolproxy.core.ContextManager
 import com.ds2api.toolproxy.core.MessageConverter
 import com.ds2api.toolproxy.core.PromptInjector
 import com.ds2api.toolproxy.core.ToolParser
@@ -46,12 +47,34 @@ object AnthropicHandler {
                             .put("properties", JSONObject().put("query", JSONObject().put("type", "string")))
                             .put("required", JSONArray().put("query"))
                     }
+                    "web_fetch" in tType || name == "web_fetch" -> {
+                        desc = desc.ifEmpty { "Fetch webpage content by URL." }
+                        JSONObject()
+                            .put("type", "object")
+                            .put("properties", JSONObject().put("url", JSONObject().put("type", "string")))
+                            .put("required", JSONArray().put("url"))
+                    }
                     "bash" in tType -> {
                         desc = desc.ifEmpty { "Execute a bash command." }
                         JSONObject()
                             .put("type", "object")
                             .put("properties", JSONObject().put("command", JSONObject().put("type", "string")))
                             .put("required", JSONArray().put("command"))
+                    }
+                    "text_editor" in tType || "str_replace" in name -> {
+                        desc = desc.ifEmpty { "View, create, or edit files." }
+                        JSONObject()
+                            .put("type", "object")
+                            .put(
+                                "properties",
+                                JSONObject()
+                                    .put("command", JSONObject().put("type", "string"))
+                                    .put("path", JSONObject().put("type", "string"))
+                                    .put("file_text", JSONObject().put("type", "string"))
+                                    .put("old_str", JSONObject().put("type", "string"))
+                                    .put("new_str", JSONObject().put("type", "string")),
+                            )
+                            .put("required", JSONArray().put("command").put("path"))
                     }
                     else -> JSONObject().put("type", "object").put("properties", JSONObject())
                 }
@@ -109,8 +132,8 @@ object AnthropicHandler {
                         if (block !is JSONObject) continue
                         when (block.optStringOrNull("type")) {
                             "text" -> textBlocks.add(block.optStringOrNull("text") ?: "")
-                            "thinking" -> {}
-                            "tool_use" -> {
+                            "thinking", "redacted_thinking" -> {}
+                            "tool_use", "server_tool_use", "mcp_tool_use" -> {
                                 val tId = block.optStringOrNull("id") ?: ""
                                 val tName = block.optStringOrNull("name") ?: ""
                                 if (tId.isNotEmpty() && tName.isNotEmpty()) toolIdToName[tId] = tName
@@ -132,7 +155,7 @@ object AnthropicHandler {
                                     toolUseInvokes.add("<invoke name=\"$tName\"></invoke>")
                                 }
                             }
-                            "tool_result" -> {
+                            "tool_result", "web_search_tool_result", "web_fetch_tool_result", "mcp_tool_result" -> {
                                 val tId = block.optStringOrNull("tool_use_id") ?: ""
                                 val tName = toolIdToName[tId] ?: "unknown_tool"
                                 val rawRes = if (block.has("content") && !block.isNull("content")) block.get("content") else ""
@@ -157,8 +180,10 @@ object AnthropicHandler {
     }
 
     fun handleCountTokens(body: JSONObject): JSONObject {
-        val chars = body.toString().length
-        return JSONObject().put("input_tokens", maxOf(1, chars / 3))
+        val total = ContextManager.estimateTokens(body.opt("system")) +
+            ContextManager.estimateTokens(body.opt("messages")) +
+            ContextManager.estimateTokens(body.opt("tools"))
+        return JSONObject().put("input_tokens", maxOf(1, total))
     }
 
     fun buildModelEntry(mid: String, displayName: String? = null, createdAt: String = "2026-01-01T00:00:00Z"): JSONObject {
@@ -206,13 +231,26 @@ object AnthropicHandler {
         val hasClientTools = openaiTools.isNotEmpty()
         val builtinWebsearchActive = !hasClientTools && cfg.enableBuiltinWebsearch && !ToolValidator.isToolChoiceNone(rawToolChoice)
         val effectiveTools = if (hasClientTools) openaiTools else if (builtinWebsearchActive) WebSearchExecutor.BUILTIN_WEBSEARCH_TOOLS else emptyList()
+        val thinkingCfg = PromptInjector.resolveThinkingConfig(
+            model = model,
+            thinking = body.optJSONObject("thinking"),
+            outputConfig = body.optJSONObject("output_config"),
+            configThinkingMode = cfg.thinkingMode,
+            configDefaultEffort = cfg.defaultReasoningEffort,
+        )
 
+        val softInputCap = maxOf(4096, cfg.contextLength.coerceAtLeast(8192) - 8192)
         val chatMsgs = convertAnthropicMessages(rawMessages, rawSystem)
         val finalMsgs = MessageConverter.convertMessages(
             messages = chatMsgs,
             tools = effectiveTools.takeIf { it.isNotEmpty() },
             toolChoice = rawToolChoice,
             parallelToolCalls = parallelToolCalls,
+            thinkingEnabled = thinkingCfg.enabled,
+            thinkingEffort = thinkingCfg.effort,
+            thinkingBudget = thinkingCfg.budgetTokens,
+            enableContextCompression = cfg.enableContextCompression,
+            maxInputTokens = softInputCap,
         )
 
         val (upstreamUrl, fallbackUrl) = OpenAiHandler.buildUpstreamUrls(cfg.upstreamBaseUrl)
@@ -266,6 +304,7 @@ object AnthropicHandler {
         eventsFlow.collect { evt ->
             when (evt) {
                 is AgentEvent.Meta -> if (evt.usage != null) usageData = evt.usage
+                is AgentEvent.Ping -> Unit
                 is AgentEvent.Reasoning -> reasoningParts.append(evt.text)
                 is AgentEvent.Text -> contentParts.append(evt.text)
                 is AgentEvent.ToolCalls -> parsedTcs.addAll(evt.calls)
@@ -379,6 +418,7 @@ object AnthropicHandler {
         eventsFlow.collect { evt ->
             when (evt) {
                 is AgentEvent.Meta -> if (evt.usage != null) usageData = evt.usage
+                is AgentEvent.Ping -> emit("event: ping\ndata: ${JSONObject().put("type", "ping")}\n\n")
                 is AgentEvent.Reasoning -> {
                     totalChars += evt.text.length
                     if (activeBlock != "thinking") {

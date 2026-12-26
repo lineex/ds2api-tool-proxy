@@ -16,7 +16,14 @@ data class ProxyConfig(
     val defaultModel: String = "dsv4",
     val forceDefaultModel: Boolean = false,
     val enableAutoRepair: Boolean = true,
+    val maxRepairAttempts: Int = 2,
     val enableBuiltinWebsearch: Boolean = false,
+    val thinkingMode: String = "auto", // auto | always | off
+    val defaultReasoningEffort: String = "high", // low | medium | high | max
+    val enableContextCompression: Boolean = true,
+    val enableAutoContinue: Boolean = true,
+    val maxContinueRounds: Int = 3,
+    val enableSseKeepalive: Boolean = true,
     val autoStart: Boolean = false,
     val contextLength: Int = DEEPSEEK_V4_FLASH_CONTEXT_LENGTH,
     val maxOutputTokens: Int = DEEPSEEK_V4_FLASH_MAX_OUTPUT_TOKENS,
@@ -35,7 +42,14 @@ data class ProxyConfig(
         obj.put("default_model", defaultModel)
         obj.put("force_default_model", forceDefaultModel)
         obj.put("enable_auto_repair", enableAutoRepair)
+        obj.put("max_repair_attempts", maxRepairAttempts)
         obj.put("enable_builtin_websearch", enableBuiltinWebsearch)
+        obj.put("thinking_mode", thinkingMode)
+        obj.put("default_reasoning_effort", defaultReasoningEffort)
+        obj.put("enable_context_compression", enableContextCompression)
+        obj.put("enable_auto_continue", enableAutoContinue)
+        obj.put("max_continue_rounds", maxContinueRounds)
+        obj.put("enable_sse_keepalive", enableSseKeepalive)
         if (includeAutoStart) {
             obj.put("auto_start", autoStart)
         }
@@ -64,6 +78,12 @@ data class ProxyConfig(
                 obj.optStringOrNull("upstream_proxy")?.trim()?.takeIf { it.isNotEmpty() }
             } else base.upstreamProxy
 
+            val tmRaw = (obj.optStringOrNull("thinking_mode") ?: base.thinkingMode).trim().lowercase()
+            val safeTm = if (tmRaw in setOf("auto", "always", "off")) tmRaw else "auto"
+
+            val effRaw = (obj.optStringOrNull("default_reasoning_effort") ?: base.defaultReasoningEffort).trim().lowercase()
+            val safeEff = if (effRaw in setOf("low", "medium", "high", "max")) effRaw else "high"
+
             return ProxyConfig(
                 upstreamBaseUrl = obj.optStringOrNull("upstream_base_url")?.trim() ?: base.upstreamBaseUrl,
                 upstreamApiKey = obj.optStringOrNull("upstream_api_key") ?: base.upstreamApiKey,
@@ -74,7 +94,14 @@ data class ProxyConfig(
                 defaultModel = obj.optStringOrNull("default_model")?.trim()?.ifEmpty { "dsv4" } ?: base.defaultModel,
                 forceDefaultModel = obj.optBoolOrNull("force_default_model") ?: base.forceDefaultModel,
                 enableAutoRepair = obj.optBoolOrNull("enable_auto_repair") ?: base.enableAutoRepair,
+                maxRepairAttempts = (obj.optIntOrNull("max_repair_attempts") ?: base.maxRepairAttempts).coerceIn(0, 5),
                 enableBuiltinWebsearch = obj.optBoolOrNull("enable_builtin_websearch") ?: base.enableBuiltinWebsearch,
+                thinkingMode = safeTm,
+                defaultReasoningEffort = safeEff,
+                enableContextCompression = obj.optBoolOrNull("enable_context_compression") ?: base.enableContextCompression,
+                enableAutoContinue = obj.optBoolOrNull("enable_auto_continue") ?: base.enableAutoContinue,
+                maxContinueRounds = (obj.optIntOrNull("max_continue_rounds") ?: base.maxContinueRounds).coerceIn(0, 10),
+                enableSseKeepalive = obj.optBoolOrNull("enable_sse_keepalive") ?: base.enableSseKeepalive,
                 autoStart = obj.optBoolOrNull("auto_start") ?: base.autoStart,
                 contextLength = safeCtx,
                 maxOutputTokens = safeMaxOut,
@@ -99,6 +126,7 @@ data class ToolFunction(
     val name: String,
     val description: String = "",
     val parameters: JSONObject? = null,
+    val strict: Boolean? = null,
 )
 
 data class Tool(
@@ -107,6 +135,7 @@ data class Tool(
     val name: String? = null,
     val description: String? = "",
     val parameters: JSONObject? = null,
+    val strict: Boolean? = null,
 ) {
     fun getFunction(): ToolFunction {
         if (function != null) return function
@@ -114,6 +143,7 @@ data class Tool(
             name = name?.takeIf { it.isNotBlank() } ?: type.ifBlank { "unknown_tool" },
             description = description ?: "",
             parameters = parameters ?: JSONObject().put("type", "object").put("properties", JSONObject()),
+            strict = strict,
         )
     }
 
@@ -129,24 +159,37 @@ data class Tool(
                         description = fnObj.optStringOrNull("description") ?: "",
                         parameters = fnObj.optJSONObject("parameters")
                             ?: JSONObject().put("type", "object").put("properties", JSONObject()),
+                        strict = fnObj.optBoolOrNull("strict"),
                     ),
                 )
             } else {
                 val tName = obj.optStringOrNull("name") ?: tType
                 var tDesc = obj.optStringOrNull("description") ?: ""
                 var tParams = obj.optJSONObject("parameters") ?: obj.optJSONObject("input_schema")
-                if (tParams == null && (tType == "web_search" || tType == "web_search_preview")) {
-                    tDesc = tDesc.ifEmpty { "Search the web for current information." }
-                    tParams = JSONObject()
-                        .put("type", "object")
-                        .put(
-                            "properties",
-                            JSONObject().put(
-                                "query",
-                                JSONObject().put("type", "string").put("description", "Search query"),
-                            ),
-                        )
-                        .put("required", JSONArray().put("query"))
+                if (tParams == null) {
+                    when (tType) {
+                        "web_search", "web_search_preview" -> {
+                            tDesc = tDesc.ifEmpty { "Search the web for current information." }
+                            tParams = JSONObject()
+                                .put("type", "object")
+                                .put("properties", JSONObject().put("query", JSONObject().put("type", "string")))
+                                .put("required", JSONArray().put("query"))
+                        }
+                        "custom" -> {
+                            tDesc = tDesc.ifEmpty { "Custom freeform tool $tName" }
+                            tParams = JSONObject()
+                                .put("type", "object")
+                                .put("properties", JSONObject().put("input", JSONObject().put("type", "string")))
+                                .put("required", JSONArray().put("input"))
+                        }
+                        "shell", "local_shell" -> {
+                            tDesc = tDesc.ifEmpty { "Execute a local shell command." }
+                            tParams = JSONObject()
+                                .put("type", "object")
+                                .put("properties", JSONObject().put("command", JSONObject().put("type", "array")))
+                                .put("required", JSONArray().put("command"))
+                        }
+                    }
                 }
                 Tool(
                     type = tType,
@@ -154,6 +197,7 @@ data class Tool(
                         name = tName,
                         description = tDesc,
                         parameters = tParams ?: JSONObject().put("type", "object").put("properties", JSONObject()),
+                        strict = obj.optBoolOrNull("strict"),
                     ),
                 )
             }
@@ -221,6 +265,12 @@ data class ChatCompletionRequest(
     val frequencyPenalty: Double? = null,
     val responseFormat: Any? = null,
     val seed: Long? = null,
+    val reasoningEffort: String? = null,
+    val reasoning: JSONObject? = null,
+    val enableThinking: Boolean? = null,
+    val thinking: JSONObject? = null,
+    val thinkingBudget: Int? = null,
+    val chatTemplateKwargs: JSONObject? = null,
 ) {
     companion object {
         fun fromJson(obj: JSONObject): ChatCompletionRequest {
@@ -258,6 +308,12 @@ data class ChatCompletionRequest(
                 frequencyPenalty = obj.optDoubleOrNull("frequency_penalty"),
                 responseFormat = respFmt,
                 seed = obj.optLongOrNull("seed"),
+                reasoningEffort = obj.optStringOrNull("reasoning_effort"),
+                reasoning = obj.optJSONObject("reasoning"),
+                enableThinking = obj.optBoolOrNull("enable_thinking"),
+                thinking = obj.optJSONObject("thinking"),
+                thinkingBudget = obj.optIntOrNull("thinking_budget"),
+                chatTemplateKwargs = obj.optJSONObject("chat_template_kwargs"),
             )
         }
     }
@@ -265,6 +321,7 @@ data class ChatCompletionRequest(
 
 sealed class AgentEvent {
     data class Meta(val chunkId: String?, val usage: JSONObject?) : AgentEvent()
+    object Ping : AgentEvent()
     data class Reasoning(val text: String) : AgentEvent()
     data class Text(val text: String) : AgentEvent()
     data class ToolCalls(val calls: List<ToolCall>) : AgentEvent()

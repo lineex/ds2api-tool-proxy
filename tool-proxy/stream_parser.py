@@ -28,6 +28,25 @@ _LT_PREFIXES = (
     "<｜tool",
     "<think>",
     "<reasoning>",
+    "<thought>",
+    "<|thought|>",
+    "<｜thought｜>",
+)
+
+_THINK_TAG_PAIRS = (
+    ("<think>", "</think>"),
+    ("<reasoning>", "</reasoning>"),
+    ("<thought>", "</thought>"),
+    ("<|thought|>", "<|/thought|>"),
+    ("<｜thought｜>", "<｜/thought｜>"),
+)
+
+_IN_THINK_TOOL_ESCAPE_RE = re.compile(
+    r"<(?:[|｜]dsml[|｜])?(?:tool_calls?|function_calls?)\s*>"
+    r"|<[|｜]\s*tool[\s_▁]*calls?[\s_▁]*begin\s*[|｜]>"
+    r"|<(?:minimax:tool_call|antml:function_calls)\s*>"
+    r"|<invoke\s+[^>]*name=",
+    re.IGNORECASE,
 )
 
 _HALLUCINATION_MARKERS = (
@@ -201,6 +220,23 @@ class UnifiedStreamParser:
             if self._in_think:
                 low = self._text_buf.lower()
                 close_pos = low.find(self._think_close_tag)
+
+                # Unclosed <think> recovery: if model starts emitting <tool_calls> directly inside thinking,
+                # close the thinking block cleanly so the tool call is NOT swallowed as reasoning!
+                escape_pos = -1
+                if self.has_tools:
+                    m_esc = _IN_THINK_TOOL_ESCAPE_RE.search(self._text_buf)
+                    if m_esc:
+                        escape_pos = m_esc.start()
+
+                if escape_pos != -1 and (close_pos == -1 or escape_pos < close_pos):
+                    think_chunk = self._text_buf[:escape_pos]
+                    self._text_buf = self._text_buf[escape_pos:]
+                    self._in_think = False
+                    if think_chunk:
+                        events.append(("reasoning", think_chunk))
+                    continue
+
                 if close_pos != -1:
                     think_chunk = self._text_buf[:close_pos]
                     self._text_buf = self._text_buf[close_pos + len(self._think_close_tag):]
@@ -209,7 +245,7 @@ class UnifiedStreamParser:
                         events.append(("reasoning", think_chunk))
                     continue
                 else:
-                    hold_len = len(self._think_close_tag)
+                    hold_len = max(len(self._think_close_tag), 28 if self.has_tools else 0)
                     if len(self._text_buf) > hold_len:
                         emit_part = self._text_buf[:-hold_len]
                         self._text_buf = self._text_buf[-hold_len:]
@@ -217,14 +253,16 @@ class UnifiedStreamParser:
                             events.append(("reasoning", emit_part))
                     break
 
-            # Normal mode: look for earliest <think>/<reasoning> or tool trigger
+            # Normal mode: look for earliest <think>/<reasoning>/<thought> or tool trigger
             low = self._text_buf.lower()
             think_pos = -1
+            found_think_open_len = 7
             found_think_close = "</think>"
-            for t_open, t_close in (("<think>", "</think>"), ("<reasoning>", "</reasoning>")):
+            for t_open, t_close in _THINK_TAG_PAIRS:
                 idx = low.find(t_open)
                 if idx != -1 and (think_pos == -1 or idx < think_pos):
                     think_pos = idx
+                    found_think_open_len = len(t_open)
                     found_think_close = t_close
 
             tool_trigger = self._find_tool_trigger() if self.has_tools else None
@@ -234,8 +272,7 @@ class UnifiedStreamParser:
                 pre = self._text_buf[:think_pos]
                 if pre:
                     self._emit_text(pre, events)
-                tag_len = 7 if found_think_close == "</think>" else 11
-                self._text_buf = self._text_buf[think_pos + tag_len:]
+                self._text_buf = self._text_buf[think_pos + found_think_open_len:]
                 self._in_think = True
                 self._think_close_tag = found_think_close
                 continue
@@ -380,7 +417,7 @@ class UnifiedStreamParser:
         lt_pos = buf.rfind("<")
         if lt_pos != -1:
             tail = buf[lt_pos:].lower()
-            prefixes = _LT_PREFIXES if self.has_tools else ("<think>", "<reasoning>")
+            prefixes = _LT_PREFIXES if self.has_tools else ("<think>", "<reasoning>", "<thought>", "<|thought|>", "<｜thought｜>")
             if any(p.startswith(tail) for p in prefixes):
                 hold_from = min(hold_from, lt_pos)
 
@@ -536,11 +573,25 @@ class UnifiedStreamParser:
         truncated_by_length = str(self.upstream_finish_reason or "").lower() == "length"
 
         if self._in_think:
-            rem_think = self._text_buf.replace("</think>", "").replace("</reasoning>", "").strip()
+            rem_buf = self._text_buf
             self._text_buf = ""
             self._in_think = False
-            if rem_think:
-                events.append(("reasoning", rem_think))
+            # Salvage any tool call emitted at EOF inside unclosed <think>
+            if self.has_tools:
+                m_esc = _IN_THINK_TOOL_ESCAPE_RE.search(rem_buf)
+                if m_esc:
+                    think_part = rem_buf[: m_esc.start()].strip()
+                    if think_part:
+                        events.append(("reasoning", think_part))
+                    self._text_buf = rem_buf[m_esc.start():]
+                else:
+                    rem_think = re.sub(r"</(?:think|reasoning|thought|[|｜]thought[|｜])>", "", rem_buf, flags=re.IGNORECASE).strip()
+                    if rem_think:
+                        events.append(("reasoning", rem_think))
+            else:
+                rem_think = re.sub(r"</(?:think|reasoning|thought|[|｜]thought[|｜])>", "", rem_buf, flags=re.IGNORECASE).strip()
+                if rem_think:
+                    events.append(("reasoning", rem_think))
 
         leftover = ""
         if self._in_tool_buffer:

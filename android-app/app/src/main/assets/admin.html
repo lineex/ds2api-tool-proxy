@@ -360,9 +360,36 @@
           <label for="proxy_api_keys">允许的代理 API Keys (逗号分隔)</label>
           <textarea id="proxy_api_keys" rows="2" placeholder="留空表示不校验密钥，多个用逗号隔开"></textarea>
         </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label for="thinking_mode">深度思考模式</label>
+            <select id="thinking_mode" style="width:100%;padding:0.6rem;background:rgba(15,23,42,0.72);border:1px solid var(--border-color);border-radius:8px;color:var(--text-main);">
+              <option value="auto">Auto (自动)</option>
+              <option value="always">Always (始终思考)</option>
+              <option value="off">Off (默认关闭)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="default_reasoning_effort">默认思考强度</label>
+            <select id="default_reasoning_effort" style="width:100%;padding:0.6rem;background:rgba(15,23,42,0.72);border:1px solid var(--border-color);border-radius:8px;color:var(--text-main);">
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="max">Max</option>
+            </select>
+          </div>
+        </div>
         <div class="check-row">
           <input type="checkbox" id="enable_auto_repair">
           <label for="enable_auto_repair">🛠️ 工具调用异常自动纠错重试 (Schema 校验 + 自修正)</label>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="enable_auto_continue">
+          <label for="enable_auto_continue">📜 长文本输出截断自动续写与重叠去重</label>
+        </div>
+        <div class="check-row">
+          <input type="checkbox" id="enable_context_compression">
+          <label for="enable_context_compression">🗜️ 超长上下文防溢出压缩 (保留首尾 + 400 自动恢复)</label>
         </div>
         <div class="check-row">
           <input type="checkbox" id="enable_builtin_websearch">
@@ -437,7 +464,11 @@ export ANTHROPIC_API_KEY="sk-tool-proxy-secret"</div>
         document.getElementById('proxy_port').value = data.proxy_port || 5002;
         document.getElementById('proxy_host').value = data.proxy_host || '0.0.0.0';
         document.getElementById('proxy_api_keys').value = (data.proxy_api_keys || []).join(', ');
+        document.getElementById('thinking_mode').value = data.thinking_mode || 'auto';
+        document.getElementById('default_reasoning_effort').value = data.default_reasoning_effort || 'high';
         document.getElementById('enable_auto_repair').checked = data.enable_auto_repair !== false;
+        document.getElementById('enable_auto_continue').checked = data.enable_auto_continue !== false;
+        document.getElementById('enable_context_compression').checked = data.enable_context_compression !== false;
         document.getElementById('enable_builtin_websearch').checked = Boolean(data.enable_builtin_websearch);
         document.getElementById('auto_start').checked = Boolean(data.auto_start);
 
@@ -472,7 +503,11 @@ export ANTHROPIC_API_KEY="sk-tool-proxy-secret"</div>
         proxy_port: newPort,
         proxy_host: document.getElementById('proxy_host').value.trim() || '0.0.0.0',
         proxy_api_keys: apiKeys,
+        thinking_mode: document.getElementById('thinking_mode').value,
+        default_reasoning_effort: document.getElementById('default_reasoning_effort').value,
         enable_auto_repair: document.getElementById('enable_auto_repair').checked,
+        enable_auto_continue: document.getElementById('enable_auto_continue').checked,
+        enable_context_compression: document.getElementById('enable_context_compression').checked,
         enable_builtin_websearch: document.getElementById('enable_builtin_websearch').checked,
         auto_start: document.getElementById('auto_start').checked
       };
