@@ -60,14 +60,25 @@ jobs:
         if: failure()
         shell: bash
         run: |
-          for log in /tmp/gradle-test.log /tmp/gradle-build.log; do
-            if [ -f "$log" ]; then
-              echo "=== Failure summary from $log ==="
-              grep -E "^e: |FAILED|FAILURE:|What went wrong:|Caused by:|Exception|AssertionError|> " "$log" | head -n 10 | while IFS= read -r line; do
-                echo "::error title=$(basename "$log")::${line}"
-              done
-            fi
-          done
+          python3 - <<'PY'
+          import pathlib, re
+          def emit(title, lines):
+              text = "\n".join(lines).strip()
+              if not text:
+                  return
+              text = text[:3500]
+              enc = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title={title}::{enc}")
+          for p in [pathlib.Path("/tmp/gradle-test.log"), pathlib.Path("/tmp/gradle-build.log")]:
+              if not p.exists():
+                  continue
+              lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+              err_lines = [l for l in lines if re.search(r"^(e:|ERROR:|FAILURE:|Caused by:|java\.|org\.junit\.|kotlin\.)|FAILED$|What went wrong:|AssertionError|Compilation error", l) and not l.startswith("> Task :")]
+              emit(f"{p.name}-errors", err_lines[:60])
+              # Also capture the tail around FAILURE / What went wrong / failed task
+              fail_idx = next((i for i, l in enumerate(lines) if "FAILURE:" in l or "FAILED" in l or l.startswith("e: ")), max(0, len(lines) - 45))
+              emit(f"{p.name}-context", lines[max(0, fail_idx - 5): fail_idx + 45])
+          PY
 
       - name: Package versioned APKs
         shell: bash
